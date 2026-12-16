@@ -1,21 +1,22 @@
 {
-  "latestVersion": "1.6.1",
-  "versionCode": 61,
+  "latestVersion": "5.0.0",
+  "versionCode": 500,
   "apkUrl": "https://sahilkumar337.github.io/AniPlay/",
-  "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v1.6.1/AniPlay.apk",
-  "releasePageUrl": "https://github.com/SahilKumar337/AniPlay/releases/tag/v1.6.1",
+  "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk",
+  "releasePageUrl": "https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0",
   "forceUpdate": false,
-  "changelog": "AniPlay v1.6.1 — Playback & Stream Precision Update (Strict Pause Control, Stream Isolation & Ghost Purge)",
+  "changelog": "AniPlay v5.0.0 — Rebuilt Native 120Hz Engine, Media3 Player & Seamless Upgrade",
   "changelogItems": [
-    "⏸️ Strict Player Pause Lock: Fixed auto-play bug where playback resumed automatically after pressing pause due to HLS fragment buffer triggers",
-    "🎯 Cross-Episode Stream Isolation: Solved episode mismatch (e.g. Ep 14 playing Ep 2) with multi-episode contamination checks and immediate active video cleanup",
-    "👻 Ghost Server Purge: Discarded unresolved scraper placeholders (AniHD, MegaPlay) when episodes haven't aired on those providers, auto-routing to active streams (WavesHD, HD-1)",
-    "🔄 Dynamic Episode Cache Bypass: Automatically invalidates stale episode lists on newly released episodes so fresh streams resolve without delay",
-    "⚡ Zero-Latency Track Switching: Active video URL resets instantly upon episode or audio track changes, eliminating prior episode audio or video leakage"
+    "🚀 Rebuilt Native Engine: 120Hz FlashList UI, instant cold starts, Picture-in-Picture & background audio",
+    "🔄 Zero-Loss Upgrade: Automatically migrates your Watchlist, Favorites, History, Progress, Settings & Cloud Login from v1.6.x",
+    "⚡ Media3 Player & Speed Fix: Smooth 0.25x–4.0x speed without audio hang, slow-network buffer shield & sticky SUB/DUB lock",
+    "📥 Clean Offline Downloads: Muxed MP4 + external .srt subtitles synced and saved straight to your phone's Videos gallery",
+    "🛡️ Universal APK (arm64 + armv7): Signed for direct in-place install over your current app with built-in auto-updater"
   ],
   "domains": {
     "neko": "https://anineko.es",
-    "waves": "https://aniwaves.ru",
+    "waves": "https://aniwaves.tv",
+    "anikoto": "https://anikoto.cz",
     "gogo": "https://anitaku.bz",
     "fallback_gogo": "https://anitaku.so",
     "animepahe": "https://animepahe.pw"
@@ -29,7 +30,6 @@
     }
   },
   "maintenanceMessage": null,
-  "bundleUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v1.6.1/bundle.zip",
   "ads": {
     "enabled": false,
     "directLink": {
@@ -44,74 +44,12 @@
       "skipDelaySeconds": 15,
       "frequencyMinutes": 0,
       "vastUrl": "",
-      "ads": [
-        {
-          "id": "ad-action-rpg",
-          "title": "Epic Anime Action RPG \u00b7 Play Free Now",
-          "brand": "Featured Game",
-          "ctaText": "Play Free",
-          "targetUrl": "https://omg10.com/4/11824426",
-          "videoUrl": "https://filesamples.com/samples/video/mp4/sample_960x400_ocean_with_audio.mp4",
-          "fallbackUrl": "https://vjs.zencdn.net/v/oceans.mp4",
-          "durationSeconds": 15
-        },
-        {
-          "id": "ad-vpn-stream",
-          "title": "Fast & Secure Anime Streaming VPN \u00b7 80% Off",
-          "brand": "Partner Deal",
-          "ctaText": "Claim 80% Off",
-          "targetUrl": "https://omg10.com/4/11824426",
-          "videoUrl": "https://vjs.zencdn.net/v/oceans.mp4",
-          "fallbackUrl": "https://filesamples.com/samples/video/mp4/sample_960x400_ocean_with_audio.mp4",
-          "durationSeconds": 15
-        },
-        {
-          "id": "ad-anime-merch",
-          "title": "Official Anime Figures & Exclusive Scale Merch",
-          "brand": "Exclusive Deals",
-          "ctaText": "Shop Deals",
-          "targetUrl": "https://omg10.com/4/11824426",
-          "videoUrl": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
-          "fallbackUrl": "https://filesamples.com/samples/video/mp4/sample_640x360.mp4",
-          "durationSeconds": 15
-        },
-        {
-          "id": "ad-anime-mmo",
-          "title": "Cyberpunk Anime Odyssey MMO \u00b7 Pre-Register Free",
-          "brand": "Global Launch",
-          "ctaText": "Pre-Register",
-          "targetUrl": "https://omg10.com/4/11824426",
-          "videoUrl": "https://filesamples.com/samples/video/mp4/sample_640x360.mp4",
-          "fallbackUrl": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
-          "durationSeconds": 15
-        }
-      ]
+      "ads": []
     },
     "banner": {
       "enabled": false,
       "network": "custom",
-      "sponsors": [
-        {
-          "id": "vpn-protection",
-          "title": "Fast & Secure Streaming with 80% Off VPN",
-          "badge": "Partner Deal",
-          "description": "Bypass ISP bandwidth throttling, access all regional anime catalogs, and stream in 4K with complete zero-log privacy.",
-          "ctaText": "Claim 80% Discount",
-          "targetUrl": "https://nordvpn.com",
-          "bannerImage": "https://images.unsplash.com/photo-1544197150-b99a580bb7a8?auto=format&fit=crop&w=800&q=80",
-          "accentColor": "#6366f1"
-        },
-        {
-          "id": "anime-merch",
-          "title": "Authentic Anime Figures & Premium Streetwear",
-          "badge": "Exclusive",
-          "description": "Explore limited edition scale figures, official manga box sets, and cozy anime apparel with worldwide priority shipping.",
-          "ctaText": "Browse Collection",
-          "targetUrl": "https://goodsmileus.com",
-          "bannerImage": "https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?auto=format&fit=crop&w=800&q=80",
-          "accentColor": "#ec4899"
-        }
-      ]
+      "sponsors": []
     }
   }
 }
