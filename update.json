@@ -3,15 +3,14 @@
   "versionCode": 500,
   "apkUrl": "https://sahilkumar337.github.io/AniPlay/",
   "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk",
-  "releasePageUrl": "https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0",
+  "releasePageUrl": "https://sahilkumar337.github.io/AniPlay/",
   "forceUpdate": false,
   "changelog": "AniPlay v5.0.0 — Rebuilt Native 120Hz Engine, Media3 Player & Seamless Upgrade",
   "changelogItems": [
-    "🚀 Rebuilt Native Engine: 120Hz FlashList UI, instant cold starts, Picture-in-Picture & background audio",
-    "🔄 Zero-Loss Upgrade: Automatically migrates your Watchlist, Favorites, History, Progress, Settings & Cloud Login from v1.6.x",
-    "⚡ Media3 Player & Speed Fix: Smooth 0.25x–4.0x speed without audio hang, slow-network buffer shield & sticky SUB/DUB lock",
-    "📥 Clean Offline Downloads: Muxed MP4 + external .srt subtitles synced and saved straight to your phone's Videos gallery",
-    "🛡️ Universal APK (arm64 + armv7): Signed for direct in-place install over your current app with built-in auto-updater"
+    "💡 Tip: First connection takes ~10-20s at 0%. If asked to 'Allow from this source', turn it ON then tap Update Now once more (or use the link below).",
+    "🚀 Rebuilt Native Engine: 120Hz UI, Media3 player with PiP, 0.25x–4.0x speed fix & synced MP4 + .srt gallery downloads",
+    "🔄 Zero-Loss Upgrade: Auto-migrates your Watchlist, Favorites, History, Progress, Settings & Cloud Login from v1.6.x",
+    "🛡️ Universal APK (arm64 + armv7): Signed for in-place upgrade over v1.6.1 with improved instant auto-updater"
   ],
   "domains": {
     "neko": "https://anineko.es",
