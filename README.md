@@ -1,62 +1,61 @@
-# 🎬 AniPlay — Modern Mobile Anime Client
+# 🎬 AniPlay — Native 120Hz Android Anime Client
 
-AniPlay is a modern, open-source mobile anime streaming client designed for Android devices. Built using a hybrid web-native architecture (React + Vite + Capacitor), it offers a fluid, glassmorphic UI, responsive controls, and high-performance video playback.
+AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming client for Android (`v5.0.0`), powered by **React Native New Architecture (Fabric & Hermes)**, **C++ JSI**, **Android Media3 ExoPlayer**, **Cloudflare Workers**, and **Supabase Cloud Sync**.
+
+<p align="center">
+  <a href="https://sahilkumar337.github.io/AniPlay/"><strong>⬇️ Quick Download Latest APK (v5.0.0 · 66.3 MB)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0"><strong>📦 GitHub Release v5.0.0</strong></a>
+</p>
 
 ---
 
-## 📱 Screenshots & Application Walkthrough
+## 📱 v5.0.0 Screenshots & Walkthrough
 
-AniPlay provides a sleek, modern, and intuitive user interface designed to match major streaming platforms. Below is an overview of the key screens and features:
-
-| **Welcome & Onboarding** | **Spotlight & Home** | **Discovery Feed** |
+| **Home & Continue Watching** | **Anime Details & Airing Alerts** | **Episodes & Offline Downloads** |
 | :---: | :---: | :---: |
-| <img src="assets/screenshots/welcome_screen.jpg" width="220" alt="Welcome Screen"> | <img src="assets/screenshots/home_screen.jpg" width="220" alt="Home Screen"> | <img src="assets/screenshots/home_feed.jpg" width="220" alt="Discovery Feed"> |
-| **Welcome Screen**<br>A stunning glassmorphic intro screen featuring a blurred collage of popular anime art, prompting guest access ("Watch now") or credentials sign-in. | **Featured Spotlight**<br>An immersive home banner highlighting trending titles (e.g. *Solo Leveling*) with dynamic context-aware backgrounds, quick list-adds, and recent episode updates. | **Content Discovery**<br>Scrolled home view detailing *Top Airing*, *Airing This Week*, and *Popular This Season* grids with clear video quality (HD) and rating indicators. |
+| <img src="assets/screenshots/home_v5.jpg" width="220" alt="Home Spotlight & Continue Watching"> | <img src="assets/screenshots/details_v5.jpg" width="220" alt="Anime Details & Airing Schedule"> | <img src="assets/screenshots/episodes_v5.jpg" width="220" alt="Episode List & Offline Downloads"> |
+| **Spotlight & Continue Watching**<br>Hero carousel with instant ratings, genre tags, Continue Watching progress bars, personalized recommendations, and a frosted capsule navbar. | **Details & Airing Countdown**<br>Dynamic blurred hero art, upcoming episode release countdown with **Remind** alerts, one-tap Play, Download, Bookmark, and Favorite controls. | **Rich Episode Browser**<br>Visual episode cards with synopses, current-episode markers, grid/list layout switch, and per-episode offline download triggers. |
 
 <br>
 
-| **Upcoming Release Schedule** | **Advanced Video Player** |
+| **Media3 Player HUD & Sub Sync** | **Clean Playback & Server Hub** |
 | :---: | :---: |
-| <img src="assets/screenshots/schedule_screen.jpg" width="220" alt="Schedule Screen"> | <img src="assets/screenshots/player_screen.jpg" width="220" alt="Video Player"> |
-| **Release Calendar**<br>A chronological, timezone-aware calendar displaying upcoming episode releases, integrated with AniList metadata and quick watchlist actions. | **HLS Video Player & Episode Hub**<br>Feature-packed media player with double-tap seek, fit options, sub/dub selectors, multi-source streaming routes (e.g. *AniHD1*, *Neko*, *Waves*), and a scrolling episode drawer. |
+| <img src="assets/screenshots/player_hud_v5.jpg" width="220" alt="Media3 Player HUD & Sub Sync"> | <img src="assets/screenshots/player_clean_v5.jpg" width="220" alt="Clean Player & Server Selector"> |
+| **Media3 HUD & Live Sub Sync**<br>Hardware-accelerated playback with **Picture-in-Picture (PiP)**, live **Sub Sync** delay offset, styled captions, `0.25x–4.0x` pitch-safe playback speeds, and **Auto** quality selection. | **Edge-to-Edge Video & Multi-Server**<br>Distraction-free playback paired with instant **SUB / DUB** switching and non-destructive multi-server routing. |
 
 ---
 
-## 🌟 Key Features
+## 🌟 Key Features (`v5.0.0`)
 
-* **🎭 Elegant UI & Fluid Animations**: Modern, dark-themed user interface utilizing curated indigo/violet accent gradients, responsive carousels, and micro-interactions.
-* **💾 Native Device Storage (Capacitor Preferences)**: Save watchlist details, favorites, and track precise watch history directly to the native Android SharedPreferences database (cache-wipe proof).
-* **📺 High-Performance HLS Player**: Custom HTML5 media player tailored for mobile touchscreens, featuring double-tap seek, automatic orientation locking/unlocking, gesture controls, and clean error states.
-* **📡 Dynamic Server Aggregation**: Fetches and aggregates public streams on-demand, automatically parsing subtitle tracks, available resolutions, and host metadata. Designed with a zero-trust architecture that never stores user credentials locally.
-* **🔄 Serverless Live Updates**: Built-in background update checker that compares installed versions against GitHub releases, enabling remote updates and domain hot-swaps instantly.
-* **📅 Adaptive Schedule Feed**: Fully integrated with the AniList GraphQL API to fetch upcoming episode releases, schedules, and metadata.
+* **⚡ Rebuilt Native 120Hz Engine:** Powered by React Native `0.88.1` (Fabric & Hermes), **Reanimated 4**, **FlashList**, and a custom **C++ JSI** storage/search engine (`AniPlayEngineJSI`) for instant launches and smooth 120Hz scrolling.
+* **🎬 Android Media3 ExoPlayer Pipeline:** Supports **Picture-in-Picture (PiP)**, background playback audio, pitch-safe `0.25x–4.0x` playback speeds, smart bandwidth prioritization on slow mobile networks, and sticky **SUB / DUB** track locking.
+* **💬 Live Sub Sync & Caption Styling:** Adjust subtitle timing live during playback and customize font size, color, background opacity, and screen position.
+* **📥 Clean Offline MP4 + `.srt` Downloads:** Remuxes video and audio cleanly into synced `.mp4` files with external `.srt` subtitles and exports straight to your phone's **Videos** gallery for offline viewing.
+* **🔄 Zero-Loss Upgrade & Cloud Sync:** Built-in **Supabase** sync for watchlist, favorites, history, episode progress, settings, and comments — plus automatic one-time migration when upgrading over legacy `v1.6.x` installs.
+* **📅 Airing Schedule & Discovery:** 14-day release schedule powered by **AniList** GraphQL with local airing reminders, search, and curated recommendations.
+* **🛡️ Universal Multi-ABI & Built-in Auto-Updater:** Signed universal APK (`arm64-v8a` + `armeabi-v7a`, Android 7.0+) with in-app **GitHub Releases** update checks.
 
 ---
 
-## 🛠️ Architecture
+## 🛠️ Tech Stack & Architecture
 
-AniPlay is built on the **Capacitor WebView Bridge** standard:
-* **UI Layer**: React Single Page Application (SPA) powered by Vite.
-* **Styling**: Vanilla CSS utilizing custom properties and modern layout elements (Flexbox/CSS Grid).
-* **Native Integration**: Capacitor plugins for hardware lifecycle hooks, status bar overlay, device orientation locks, and native SharedPreferences database access.
+* **Mobile App:** React Native `0.88.1` (New Architecture / Fabric / Hermes), Kotlin (`AniPlayNativeModule`), C++ JSI (`AniPlayEngineJSI`), Reanimated 4, FlashList, Expo Image
+* **Video & Offline Pipeline:** Android **Media3 ExoPlayer**, Adaptive Bitrate + slow-network guard, TS/ADTS-to-MP4 remuxer, `MediaStore` export, Picture-in-Picture
+* **Edge & Cloud Backend:** **Cloudflare Workers + D1/KV** for sub-15ms stream/slug resolution & CDN QoE health scoring, plus **Supabase** (PostgreSQL, Auth, Push Notifications)
+* **Catalog & Updates:** **AniList** GraphQL API & automated **GitHub Releases** (`update.json`) OTA updates
 
 ---
 
 ## 📲 Installation
 
-To run AniPlay on your Android phone, download the latest build from the Releases tab:
-
-1. Go to the [Releases](https://github.com/SahilKumar337/AniPlay/releases) page.
-2. Download the **app-release.apk** file.
-3. Open the downloaded file on your Android device.
-4. Enable *"Install from Unknown Sources"* if prompted by your system.
-5. Tap **Install** and launch **AniPlay**!
+1. Open **[AniPlay Download Page](https://sahilkumar337.github.io/AniPlay/)** (or download **`AniPlay.apk`** directly from **[v5.0.0 Releases](https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0)**).
+2. Tap the downloaded APK — existing **`v1.6.x`** users can update **directly in place** without uninstalling (your Watchlist, Favorites, History, Episode Progress, Settings, and Login migrate automatically).
+3. If Android asks for **"Allow from this source"**, turn it **ON** and tap **Install**.
 
 ---
 
-## 🔒 Privacy & Security
+## 🔒 Privacy & Transparency
 
-AniPlay values your privacy:
-* All favorites, watch history, and playlists are stored **locally** on your device.
-* No personal data or user accounts are sent to external databases.
-* Streaming connections are requested directly to aggregation endpoints, keeping the user interface completely independent.
+* Watchlist, progress, settings, and playback history stay cached locally on your device via C++ JSI storage, with optional cloud sync only when you choose to sign into a Supabase account.
+* Anonymous CDN health metrics contain no personal identifiers and are used solely to prioritize reliable video servers.
