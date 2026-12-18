@@ -4,7 +4,7 @@
   "apkUrl": "https://sahilkumar337.github.io/AniPlay/",
   "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk",
   "releasePageUrl": "https://sahilkumar337.github.io/AniPlay/",
-  "forceUpdate": false,
+  "forceUpdate": true,
   "changelog": "AniPlay v5.0.0 — Rebuilt Native 120Hz Engine, Media3 Player & Seamless Upgrade",
   "changelogItems": [
     "💡 Tip: First connection takes ~10-20s at 0%. If asked to 'Allow from this source', turn it ON then tap Update Now once more (or use the link below).",
@@ -14,7 +14,7 @@
   ],
   "domains": {
     "neko": "https://anineko.es",
-    "waves": "https://aniwaves.tv",
+    "waves": "https://zokoanime.video",
     "anikoto": "https://anikoto.cz",
     "gogo": "https://anitaku.bz",
     "fallback_gogo": "https://anitaku.so",
@@ -26,6 +26,14 @@
       "anikoto": "crowned-in-a-hundred-days",
       "anikotoId": "8906",
       "waves": "bai-ri-cheng-wang-82689"
+    },
+    "207329": {
+      "anikoto": "the-laid-off-cheat-granting-mage-enjoys-a-second-lease-on-life-369f0",
+      "anikotoId": "9058"
+    },
+    "212888": {
+      "anikoto": "overgeared-a487c",
+      "anikotoId": "9030"
     }
   },
   "maintenanceMessage": null,
