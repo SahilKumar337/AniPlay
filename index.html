@@ -1,254 +1,462 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="en" data-type="software" data-radius="soft">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Download AniPlay v5.0.0 Update</title>
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: #06060f;
-      color: #f1f5f9;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 24px 20px;
-      text-align: center;
-      overflow-x: hidden;
-    }
-    .bg-glow {
-      position: fixed;
-      top: 20%;
-      left: 50%;
-      transform: translate(-50%, -50%);
-      width: 320px;
-      height: 320px;
-      background: radial-gradient(circle, rgba(99, 102, 241, 0.22) 0%, rgba(168, 85, 247, 0.08) 50%, transparent 70%);
-      pointer-events: none;
-      z-index: 0;
-    }
-    .card {
-      position: relative;
-      z-index: 1;
-      width: 100%;
-      max-width: 420px;
-      background: rgba(18, 18, 30, 0.75);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 28px;
-      padding: 32px 24px;
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
-    }
-    .logo-badge {
-      width: 68px;
-      height: 68px;
-      border-radius: 20px;
-      background: linear-gradient(135deg, #6366f1, #a855f7);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      margin: 0 auto 20px;
-      box-shadow: 0 10px 25px rgba(99, 102, 241, 0.4);
-    }
-    .logo-badge svg {
-      width: 34px;
-      height: 34px;
-      fill: #ffffff;
-    }
-    h1 {
-      font-size: 24px;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      margin-bottom: 6px;
-      color: #ffffff;
-    }
-    .version-tag {
-      display: inline-block;
-      padding: 4px 12px;
-      border-radius: 999px;
-      background: rgba(99, 102, 241, 0.15);
-      border: 1px solid rgba(99, 102, 241, 0.3);
-      color: #a5b4fc;
-      font-size: 13px;
-      font-weight: 700;
-      margin-bottom: 16px;
-    }
-    p.desc {
-      font-size: 14px;
-      color: #94a3b8;
-      line-height: 1.5;
-      margin-bottom: 24px;
-    }
-    .btn-download {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      width: 100%;
-      padding: 16px;
-      border-radius: 16px;
-      background: linear-gradient(135deg, #6366f1, #8b5cf6);
-      color: #ffffff;
-      font-size: 16px;
-      font-weight: 700;
-      text-decoration: none;
-      box-shadow: 0 10px 25px rgba(99, 102, 241, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.2) inset;
-      transition: transform 0.15s ease, box-shadow 0.15s ease;
-      cursor: pointer;
-      border: none;
-      margin-bottom: 14px;
-    }
-    .btn-download:active {
-      transform: scale(0.98);
-    }
-    .btn-secondary {
-      display: block;
-      width: 100%;
-      padding: 12px;
-      border-radius: 14px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      color: #cbd5e1;
-      font-size: 13px;
-      font-weight: 600;
-      text-decoration: none;
-      transition: background 0.15s ease;
-      margin-bottom: 24px;
-    }
-    .btn-secondary:active {
-      background: rgba(255, 255, 255, 0.1);
-    }
-    .instructions {
-      text-align: left;
-      background: rgba(0, 0, 0, 0.3);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 16px;
-      padding: 16px;
-      font-size: 12px;
-      color: #94a3b8;
-      line-height: 1.6;
-    }
-    .instructions-title {
-      font-weight: 700;
-      color: #e2e8f0;
-      margin-bottom: 8px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .instructions ol {
-      margin-left: 18px;
-    }
-    .instructions li {
-      margin-bottom: 4px;
-    }
-    .status-msg {
-      font-size: 12px;
-      color: #38bdf8;
-      margin-top: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-    .spinner {
-      width: 12px;
-      height: 12px;
-      border: 2px solid rgba(56, 189, 248, 0.3);
-      border-top-color: #38bdf8;
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AniPlay: ad-free anime streaming for Android</title>
+  <meta name="description" content="Download AniPlay v5.0.0 APK for Android. Watch subbed and dubbed anime with zero popup tabs, live Sub Sync, dual-server switching, and offline MP4 downloads.">
+  <meta name="site-kind" content="software">
+  <meta name="page-type" content="software">
+  <meta name="theme-color" content="#0a0d14">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="AniPlay">
+  <meta property="og:title" content="AniPlay — Ad-free anime streaming for Android">
+  <meta property="og:description" content="Watch subbed and dubbed episodes with Server 1 and 2 failover, live Sub Sync, and offline MP4 + SRT saves. Free APK (v5.0.0 · 66.3 MB).">
+  <meta property="og:url" content="https://sahilkumar337.github.io/AniPlay/">
+  <meta property="og:image" content="https://sahilkumar337.github.io/AniPlay/assets/og-share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="AniPlay — Ad-free anime streaming for Android">
+  <meta name="twitter:description" content="Zero popup tabs, instant Sub/Dub + Server 1 & 2 switch, and gallery MP4 downloads.">
+  <meta name="twitter:image" content="https://sahilkumar337.github.io/AniPlay/assets/og-share.jpg">
+
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assets/styles.css">
+  <script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),400)</script>
 </head>
 <body>
-  <div class="bg-glow"></div>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-  <div class="card">
-    <div class="logo-badge">
-      <svg viewBox="0 0 24 24"><path d="M5 3l14 9-14 9V3z"/></svg>
-    </div>
+  <header class="nav">
+    <div class="wrap nav__bar">
+      <a class="nav__brand" href="#top">
+        <img class="nav__logo-img" src="./assets/aniplay-icon.png" alt="AniPlay app icon" width="30" height="30">
+        <span>AniPlay</span>
+      </a>
 
-    <h1>AniPlay Update Ready</h1>
-    <div class="version-tag">Version 5.0.0 (Native 120Hz Engine)</div>
+      <nav class="nav__links" aria-label="Main">
+        <a class="nav__link" href="#screens">Screens</a>
+        <a class="nav__link" href="#features">Features</a>
+        <a class="nav__link" href="#install">Install</a>
+        <a class="nav__link" href="#faq">FAQ</a>
+        <a class="nav__link" href="https://github.com/SahilKumar337/AniPlay" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
 
-    <p class="desc">
-      Rebuilt native Media3 player with PiP, 120Hz animations, pitch-safe speeds, offline MP4 + gallery downloads, and seamless v1.6.x data migration.
-    </p>
-
-    <!-- Primary Action: Direct Download -->
-    <a id="downloadBtn" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk" class="btn-download" target="_blank" rel="noopener noreferrer" onclick="handleDownloadClick(event)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      Download APK (66.3 MB)
-    </a>
-
-    <!-- Secondary: Alternative direct asset link -->
-    <a id="mirrorBtn" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay-v5.0.0.apk" class="btn-secondary" target="_blank" rel="noopener noreferrer" style="margin-bottom: 10px;">
-      Alternative Download Link (Mirror) ↗
-    </a>
-
-    <!-- Secondary: GitHub Release Page -->
-    <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0" class="btn-secondary" target="_blank" rel="noopener noreferrer">
-      View on GitHub Releases ↗
-    </a>
-
-    <!-- Helpful tips to prevent Chrome confusion -->
-    <div class="instructions">
-      <div class="instructions-title">
-        <span>💡</span> Quick Installation Guide:
+      <div class="nav__actions">
+        <a class="btn btn--primary" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">Download APK</a>
+        <button id="nav-toggle" class="nav__toggle" type="button" aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open menu">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 5.5h14M3 10h14M3 14.5h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
-      <ol>
-        <li>Tap <strong>Download APK</strong> above.</li>
-        <li>If Chrome asks <em>"File might be harmful"</em>, tap <strong>Download anyway</strong> (AniPlay is 100% safe & open source).</li>
-        <li>Swipe down from the top of your screen to monitor the download progress.</li>
-        <li>Once finished, tap the notification to update directly over v1.6.x — your Watchlist, History &amp; Login migrate automatically!</li>
-      </ol>
     </div>
+  </header>
 
-    <div class="status-msg" id="statusMsg">
-      <div class="spinner"></div>
-      <span>Starting download automatically in <b id="cd">2</b>s...</span>
+  <div id="mobile-drawer" class="mobile-drawer" aria-label="Mobile menu">
+    <div class="mobile-drawer__list">
+      <a class="mobile-drawer__link" href="#screens">Screens</a>
+      <a class="mobile-drawer__link" href="#features">Features</a>
+      <a class="mobile-drawer__link" href="#install">Install guide</a>
+      <a class="mobile-drawer__link" href="#faq">Common questions</a>
+      <a class="mobile-drawer__link" href="https://github.com/SahilKumar337/AniPlay" target="_blank" rel="noopener noreferrer">Source code on GitHub</a>
+      <a class="btn btn--primary mobile-drawer__cta" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">Download APK v5.0.0</a>
     </div>
   </div>
 
-  <script>
-    var APK_URL = "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk";
-    var countdown = 2;
-    var timerInterval = null;
+  <main id="main">
+    <section id="top" class="hero" aria-labelledby="hero-h">
+      <div class="wrap">
+        <div id="auto-banner" class="auto-banner" role="status">
+          <span>Starting AniPlay v5.0.0 APK download automatically.</span>
+          <a href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">Start APK download manually</a>
+        </div>
 
-    function startAutoDownload() {
-      timerInterval = setInterval(function() {
-        countdown--;
-        var cd = document.getElementById('cd');
-        if (cd) cd.textContent = countdown;
+        <div class="grid-12 hero__grid">
+          <div class="hero__copy">
+            <h1 id="hero-h" class="hero__title">Ad-free anime streaming for Android</h1>
+            <p class="hero__lead">Watch subbed and dubbed episodes inside a native Media3 video player with 1-tap Server 1 &amp; 2 failover, live Sub Sync, and offline MP4 downloads. Zero popup tabs or redirects.</p>
+            <div class="hero__actions">
+              <a class="btn btn--primary" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">
+                <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 3v9.5m0 0l-3.5-3.5m3.5 3.5l3.5-3.5M4 15.5h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>Download APK (66.3 MB)</span>
+              </a>
+              <a class="btn btn--secondary" href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0" target="_blank" rel="noopener noreferrer">View v5.0.0 release notes</a>
+            </div>
+            <p class="hero__meta">Version 5.0.0 · Android 8.0+ · Free &amp; Open Source</p>
+          </div>
 
-        if (countdown <= 0) {
-          clearInterval(timerInterval);
-          window.location.href = APK_URL;
+          <div class="hero__stage">
+            <div class="hero-phones">
+              <figure class="phone-shot">
+                <img src="./assets/screen-home.jpg" alt="AniPlay Home screen showing The Apothecary Diaries Season 3 banner and Continue Watching queue" width="581" height="1280" fetchpriority="high">
+              </figure>
+              <figure class="phone-shot phone-shot--secondary">
+                <img src="./assets/screen-player.jpg" alt="AniPlay native video player with live subtitles, Sub Sync slider, and Server 1 and Server 2 toggles" width="581" height="1280">
+              </figure>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-          var status = document.getElementById('statusMsg');
-          if (status) {
-            status.innerHTML = '<span style="color:#4ade80;font-weight:700;">✓ Download started! Check your notification bar above.</span>';
-          }
-        }
-      }, 1000);
-    }
+    <section id="screens" class="band band--surface" aria-labelledby="screens-h">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="screens-h" class="section-title">Inside AniPlay v5.0.0 on Android</h2>
+          <p class="section-lead">Rebuilt on a native React Native and Media3 architecture for 120Hz scrolling, fast cold starts, Picture-in-Picture, and local storage persistence.</p>
+        </div>
 
-    function handleDownloadClick(e) {
-      if (timerInterval) clearInterval(timerInterval);
-      var status = document.getElementById('statusMsg');
-      if (status) {
-        status.innerHTML = '<span style="color:#4ade80;font-weight:700;">✓ Download starting! Check your notification bar above.</span>';
-      }
-    }
+        <div class="grid-12 screens-grid">
+          <div class="screen-tabs" role="tablist" aria-label="AniPlay app screens">
+            <button type="button" class="screen-tab is-active" role="tab" data-screen-index="0" aria-selected="true">
+              <span class="screen-tab__num">01</span>
+              <span>
+                <span class="screen-tab__title">Anime Details &amp; IST Airing Countdown</span>
+                <span class="screen-tab__desc">Check when the next episode drops in local time, queue reminders, read reviews, or jump straight to playback.</span>
+              </span>
+            </button>
+            <button type="button" class="screen-tab" role="tab" data-screen-index="1" aria-selected="false">
+              <span class="screen-tab__num">02</span>
+              <span>
+                <span class="screen-tab__title">Episode Queue &amp; Offline MP4 Saves</span>
+                <span class="screen-tab__desc">Every episode lists direct download buttons so you can save MP4 files plus SRT subtitles for travel.</span>
+              </span>
+            </button>
+            <button type="button" class="screen-tab" role="tab" data-screen-index="2" aria-selected="false">
+              <span class="screen-tab__num">03</span>
+              <span>
+                <span class="screen-tab__title">Clean Fullscreen Viewing</span>
+                <span class="screen-tab__desc">OLED obsidian chrome vanishes during playback so soft-rendered subtitles stay legible against bright scenes.</span>
+              </span>
+            </button>
+            <button type="button" class="screen-tab" role="tab" data-screen-index="3" aria-selected="false">
+              <span class="screen-tab__num">04</span>
+              <span>
+                <span class="screen-tab__title">Native Player, Sub Sync &amp; Server Failover</span>
+                <span class="screen-tab__desc">Switch Sub or Dub, toggle Server 1 and Server 2 without leaving the player, nudge subtitle timing live, or dock Picture-in-Picture.</span>
+              </span>
+            </button>
+            <button type="button" class="screen-tab" role="tab" data-screen-index="4" aria-selected="false">
+              <span class="screen-tab__num">05</span>
+              <span>
+                <span class="screen-tab__title">Home Feed &amp; Continue Watching</span>
+                <span class="screen-tab__desc">Pick up right where you paused with synced episode timestamps, hero banners, and recommendations.</span>
+              </span>
+            </button>
+          </div>
 
-    startAutoDownload();
-  </script>
+          <div class="screen-stage">
+            <div class="device-frame">
+              <img id="showcase-img" src="./assets/screen-detail.jpg" alt="AniPlay Anime Detail screen displaying Episode 12 Airing Soon reminder card, Synopsis, Play, and Downloads buttons" width="581" height="1280">
+            </div>
+            <div class="screen-controls">
+              <button id="screen-prev" class="btn btn--secondary" type="button" aria-label="Show previous app screen">Prev screen</button>
+              <span id="showcase-counter" class="screen-counter">01 / 05</span>
+              <button id="screen-next" class="btn btn--secondary" type="button" aria-label="Show next app screen">Next screen</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="band" aria-labelledby="features-h">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="features-h" class="section-title">Why viewers leave anime websites behind</h2>
+          <p class="section-lead">Browser sites bury playback behind invisible ad layers and broken embeds. AniPlay strips everything down to fast direct streaming.</p>
+        </div>
+
+        <div class="grid-12 feature-split">
+          <div class="compare-panel" aria-label="AniPlay compared to anime websites">
+            <div class="compare-row">
+              <span>Experience</span>
+              <span>AniPlay v5.0</span>
+              <span>Browser Sites</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Popup ad tabs</span>
+              <span class="compare-row__good">Zero popups</span>
+              <span class="compare-row__bad">3–5 redirects</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Server backup</span>
+              <span class="compare-row__good">1-tap Server 1 &amp; 2</span>
+              <span class="compare-row__bad">Page reloads</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Subtitle offset</span>
+              <span class="compare-row__good">Live Sub Sync</span>
+              <span class="compare-row__bad">Not available</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Offline travel</span>
+              <span class="compare-row__good">Gallery MP4 + SRT</span>
+              <span class="compare-row__bad">Fails in Chrome</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Airing times</span>
+              <span class="compare-row__good">Local IST schedule</span>
+              <span class="compare-row__bad">JST / UTC only</span>
+            </div>
+            <div class="compare-row">
+              <span class="compare-row__label">Watchlist sync</span>
+              <span class="compare-row__good">Cloud + AniList</span>
+              <span class="compare-row__bad">Lost on cache clear</span>
+            </div>
+          </div>
+
+          <div class="cap-grid">
+            <article class="cap-item">
+              <div class="cap-visual" role="img" aria-label="Media3 player control preview">
+                <svg width="100%" height="52" viewBox="0 0 240 52" fill="none" aria-hidden="true">
+                  <rect x="0" y="14" width="240" height="6" rx="3" fill="#1a2132"/>
+                  <rect x="0" y="14" width="154" height="6" rx="3" fill="#5ab9fc"/>
+                  <circle cx="154" cy="17" r="7" fill="#e9edf3"/>
+                  <rect x="0" y="32" width="68" height="18" rx="6" fill="#1a2132" stroke="#2d3954"/>
+                  <text x="12" y="45" fill="#e9edf3" font-family="DM Mono, monospace" font-size="10">SERVER 1</text>
+                  <rect x="76" y="32" width="50" height="18" rx="6" fill="#131824" stroke="#2d3954"/>
+                  <text x="86" y="45" fill="#a6b0c3" font-family="DM Mono, monospace" font-size="10">1.25x</text>
+                  <rect x="192" y="32" width="48" height="18" rx="6" fill="rgba(90,185,252,0.16)" stroke="#5ab9fc"/>
+                  <text x="206" y="45" fill="#5ab9fc" font-family="DM Mono, monospace" font-size="10">PiP</text>
+                </svg>
+              </div>
+              <h3 class="cap-item__title">Media3 hardware decoding</h3>
+              <p class="cap-item__body">Uses Android's native ExoPlayer pipeline with Picture-in-Picture, background audio, double-tap seek, and auto quality switching.</p>
+            </article>
+
+            <article class="cap-item">
+              <div class="cap-visual" role="img" aria-label="Live subtitle timing offset preview">
+                <svg width="100%" height="52" viewBox="0 0 240 52" fill="none" aria-hidden="true">
+                  <rect x="0" y="4" width="240" height="44" rx="8" fill="#131824"/>
+                  <text x="14" y="30" fill="#a6b0c3" font-family="DM Mono, monospace" font-size="11">SUB OFFSET</text>
+                  <rect x="116" y="13" width="32" height="26" rx="6" fill="#1a2132"/>
+                  <text x="127" y="30" fill="#e9edf3" font-family="DM Mono, monospace" font-size="13">-</text>
+                  <text x="155" y="30" fill="#5ab9fc" font-family="DM Mono, monospace" font-size="12">+0.2s</text>
+                  <rect x="198" y="13" width="32" height="26" rx="6" fill="#1a2132"/>
+                  <text x="209" y="30" fill="#e9edf3" font-family="DM Mono, monospace" font-size="13">+</text>
+                </svg>
+              </div>
+              <h3 class="cap-item__title">Live Sub Sync offset</h3>
+              <p class="cap-item__body">If captions drift ahead or behind dialogue by a fraction of a second, shift the offset inside the player without restarting.</p>
+            </article>
+
+            <article class="cap-item">
+              <div class="cap-visual" role="img" aria-label="Offline MP4 and SRT download badge preview">
+                <svg width="100%" height="52" viewBox="0 0 240 52" fill="none" aria-hidden="true">
+                  <rect x="0" y="4" width="240" height="44" rx="8" fill="#131824"/>
+                  <rect x="12" y="14" width="44" height="24" rx="6" fill="rgba(52,211,153,0.16)" stroke="#34d399"/>
+                  <text x="24" y="30" fill="#34d399" font-family="DM Mono, monospace" font-size="11">MP4</text>
+                  <rect x="64" y="14" width="44" height="24" rx="6" fill="rgba(90,185,252,0.15)" stroke="#5ab9fc"/>
+                  <text x="76" y="30" fill="#5ab9fc" font-family="DM Mono, monospace" font-size="11">SRT</text>
+                  <text x="122" y="30" fill="#e9edf3" font-family="DM Mono, monospace" font-size="11">Saved to Gallery</text>
+                </svg>
+              </div>
+              <h3 class="cap-item__title">Direct MP4 + SRT downloads</h3>
+              <p class="cap-item__body">Save episodes straight into your phone storage with matched subtitle files so episodes stay playable on flights or commutes.</p>
+            </article>
+
+            <article class="cap-item">
+              <div class="cap-visual" role="img" aria-label="Zero-loss v1.6.1 upgrade flow diagram">
+                <svg width="100%" height="52" viewBox="0 0 240 52" fill="none" aria-hidden="true">
+                  <rect x="0" y="4" width="240" height="44" rx="8" fill="#131824"/>
+                  <rect x="12" y="14" width="66" height="24" rx="6" fill="#1a2132"/>
+                  <text x="25" y="30" fill="#a6b0c3" font-family="DM Mono, monospace" font-size="11">v1.6.x</text>
+                  <path d="M88 26h24m-6-5l6 5-6 5" stroke="#5ab9fc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <rect x="122" y="14" width="106" height="24" rx="6" fill="rgba(90,185,252,0.16)" stroke="#5ab9fc"/>
+                  <text x="133" y="30" fill="#e9edf3" font-family="DM Mono, monospace" font-size="11">v5.0 Migrated</text>
+                </svg>
+              </div>
+              <h3 class="cap-item__title">Zero-loss v1.6.x upgrade</h3>
+              <p class="cap-item__body">Upgrading from older AniPlay builds automatically imports your local watchlist, favorites, watch progress, and signed-in cloud account.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="band band--surface" aria-labelledby="install-h">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="install-h" class="section-title">Install on Android in under a minute</h2>
+          <p class="section-lead">Because AniPlay is distributed directly via GitHub Releases outside the Play Store, Android prompts once for side-loading permission.</p>
+        </div>
+
+        <div class="steps-grid">
+          <article class="step-card">
+            <div class="step-visual" role="img" aria-label="Chrome download prompt preview">
+              <svg width="100%" height="56" viewBox="0 0 280 56" fill="none" aria-hidden="true">
+                <rect x="0" y="6" width="280" height="44" rx="10" fill="#131824"/>
+                <circle cx="24" cy="28" r="10" fill="rgba(90,185,252,0.2)"/>
+                <path d="M24 22v10m0 0l-3.5-3.5M24 32l3.5-3.5" stroke="#5ab9fc" stroke-width="1.6" stroke-linecap="round"/>
+                <text x="44" y="25" fill="#e9edf3" font-family="Outfit, sans-serif" font-size="12" font-weight="500">AniPlay.apk · 66.3 MB</text>
+                <text x="44" y="40" fill="#a6b0c3" font-family="DM Mono, monospace" font-size="10">Tap Download anyway</text>
+              </svg>
+            </div>
+            <span class="step-card__num">STEP 01</span>
+            <h3 class="step-card__title">Download AniPlay.apk</h3>
+            <p class="step-card__body">Tap Download APK to fetch the signed 66.3 MB release directly from GitHub. If Chrome shows a generic APK notice, choose Download anyway.</p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-visual" role="img" aria-label="Android allow unknown sources toggle">
+              <svg width="100%" height="56" viewBox="0 0 280 56" fill="none" aria-hidden="true">
+                <rect x="0" y="6" width="280" height="44" rx="10" fill="#131824"/>
+                <text x="16" y="32" fill="#e9edf3" font-family="Outfit, sans-serif" font-size="12" font-weight="500">Allow from this source</text>
+                <rect x="218" y="18" width="44" height="20" rx="10" fill="#5ab9fc"/>
+                <circle cx="250" cy="28" r="7" fill="#070b12"/>
+              </svg>
+            </div>
+            <span class="step-card__num">STEP 02</span>
+            <h3 class="step-card__title">Allow browser install once</h3>
+            <p class="step-card__body">Open the finished file from Chrome or your Files app. Toggle Allow from this source for Chrome in Settings, then navigate back and tap Install.</p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-visual" role="img" aria-label="AniPlay ready to stream status">
+              <svg width="100%" height="56" viewBox="0 0 280 56" fill="none" aria-hidden="true">
+                <rect x="0" y="6" width="280" height="44" rx="10" fill="#131824"/>
+                <circle cx="24" cy="28" r="10" fill="rgba(52,211,153,0.2)"/>
+                <path d="M19.5 28l3 3 6-6" stroke="#34d399" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                <text x="44" y="25" fill="#e9edf3" font-family="Outfit, sans-serif" font-size="12" font-weight="500">Watchlist imported</text>
+                <text x="44" y="40" fill="#34d399" font-family="DM Mono, monospace" font-size="10">Ready · Zero signup needed</text>
+              </svg>
+            </div>
+            <span class="step-card__num">STEP 03</span>
+            <h3 class="step-card__title">Open and resume watching</h3>
+            <p class="step-card__body">Launch AniPlay right away. No mandatory signup is required to stream, and existing v1.6.x watchlists migrate automatically.</p>
+          </article>
+        </div>
+
+        <div class="mirror-bar">
+          <div class="mirror-bar__info">
+            <span class="mirror-bar__title">Backup mirror or friend invite</span>
+            <span class="mirror-bar__mono">Release: v5.0.0 · File: AniPlay.apk (66.3 MB) · Target: Android 8.0+ (ARM64 / ARMv7 / x86_64)</span>
+          </div>
+          <div class="mirror-bar__links">
+            <a class="btn btn--secondary" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay-v5.0.0.apk">Download mirror APK</a>
+            <button class="btn btn--secondary" type="button" data-share-site>Share AniPlay link</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="band" aria-labelledby="faq-h">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="faq-h" class="section-title">Common questions before installing</h2>
+          <p class="section-lead">Straight answers about APK permissions, upgrading from older builds, and stream playback.</p>
+        </div>
+
+        <div class="grid-12 faq-split">
+          <div class="faq-list">
+            <div class="faq-item">
+              <button id="faq-q1" class="faq-trigger" type="button" aria-expanded="true" aria-controls="faq-a1">
+                <span>Why does Chrome or Android warn before installing an APK?</span>
+                <svg class="faq-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <div id="faq-a1" class="faq-panel" aria-labelledby="faq-q1">
+                <p>Android and Chrome display that generic warning for every APK file downloaded outside the Google Play Store, regardless of developer. The full AniPlay source code and signed release artifacts are public on GitHub under <strong>SahilKumar337/AniPlay</strong>.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <button id="faq-q2" class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a2">
+                <span>Will updating from v1.6.1 delete my watchlist or episode progress?</span>
+                <svg class="faq-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <div id="faq-a2" class="faq-panel" aria-labelledby="faq-q2" hidden>
+                <p>No. v5.0.0 runs an automatic legacy bridge on first startup that copies your local watchlist, favorites, recently watched list, timestamps, settings, and signed-in session from older builds into native storage.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <button id="faq-q3" class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a3">
+                <span>What should I tap if an episode buffers or subtitles drift?</span>
+                <svg class="faq-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <div id="faq-a3" class="faq-panel" aria-labelledby="faq-q3" hidden>
+                <p>Tap <strong>Server 2</strong> right beneath the player frame to hot-swap streams without reloading or losing your timestamp. For subtitle timing, tap <strong>Sub Sync</strong> at the top-right of the video player to shift timing forward or back in real time.</p>
+              </div>
+            </div>
+
+            <div class="faq-item">
+              <button id="faq-q4" class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a4">
+                <span>Do I have to create an account to use AniPlay?</span>
+                <svg class="faq-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <div id="faq-a4" class="faq-panel" aria-labelledby="faq-q4" hidden>
+                <p>No. You can stream, search, check the airing schedule, and download episodes offline as a guest right after opening the app. Creating a cloud account or connecting AniList is optional for cross-device sync.</p>
+              </div>
+            </div>
+          </div>
+
+          <aside class="faq-aside">
+            <img src="./assets/screen-episodes.jpg" alt="AniPlay Episode queue showing episode list and one-tap MP4 download buttons" width="581" height="1280">
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band--surface" aria-labelledby="close-h">
+      <div class="wrap">
+        <div class="closing-box">
+          <div class="closing-box__copy">
+            <h2 id="close-h" class="section-title">Start watching without popup tabs</h2>
+            <p class="section-lead">Download the latest AniPlay APK (v5.0.0 · 66.3 MB) directly from GitHub Releases or share this page with friends who stream anime on Android.</p>
+          </div>
+          <div class="closing-box__actions">
+            <a class="btn btn--primary" href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">Download APK v5.0.0</a>
+            <button class="btn btn--secondary" type="button" data-share-site>Copy share link</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <div class="footer__top">
+        <div>
+          <a class="nav__brand" href="#top">
+            <img class="nav__logo-img" src="./assets/aniplay-icon.png" alt="AniPlay icon" width="28" height="28">
+            <span>AniPlay</span>
+          </a>
+          <p class="footer__brand-desc">Open-source native Android anime client indexing publicly available third-party streams without hosting or distributing copyrighted video files.</p>
+        </div>
+
+        <nav class="footer__links" aria-label="Footer navigation">
+          <a href="https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk">Download APK v5.0.0</a>
+          <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0" target="_blank" rel="noopener noreferrer">Release notes</a>
+          <a href="https://github.com/SahilKumar337/AniPlay" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+          <a href="https://github.com/SahilKumar337/AniPlay/issues" target="_blank" rel="noopener noreferrer">Report broken stream</a>
+        </nav>
+      </div>
+
+      <div class="footer__bottom">
+        <span>© 2026 AniPlay · Built by Sahil Kumar</span>
+        <span>Android 8.0+ · Signed APK distributed via GitHub Releases</span>
+      </div>
+    </div>
+  </footer>
+
+  <div id="copy-toast" class="copy-toast" role="status" aria-live="polite"></div>
+  <script src="./assets/app.js" defer></script>
 </body>
 </html>
