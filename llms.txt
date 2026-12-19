@@ -1,0 +1,16 @@
+# AniPlay
+
+> Free, open-source native Android anime streaming client built with React Native and Media3 ExoPlayer.
+
+- Official Website: https://sahilkumar337.github.io/AniPlay/
+- Source Repository: https://github.com/SahilKumar337/AniPlay
+- Latest Release: v5.0.0 (`AniPlay.apk`, 66.3 MB, Android 8.0+)
+- Direct APK Download: https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk
+
+## Core Capabilities
+- **Ad-Free Native Playback:** Uses Android Media3 ExoPlayer with hardware decoding, Picture-in-Picture, background audio, and zero browser popup tabs or redirects.
+- **Dual-Server Failover & SUB/DUB Switch:** Hot-swap Server 1 and Server 2 or switch subtitled and dubbed audio right inside the player without losing playback timestamps.
+- **Live Sub Sync:** Adjust subtitle timing offset (+/- seconds) in real time without leaving fullscreen.
+- **Offline MP4 + SRT Downloads:** Save individual episodes with matched subtitle files locally for offline viewing.
+- **Automatic Local Timezone Schedule:** Converts global broadcast timestamps (`airingAt`) into the user's device timezone anywhere in the world, with episode reminders and unread release alerts.
+- **Optional AniList & Cloud Sync:** Stream as a guest immediately or sign in for cross-device watchlist, progress, and settings sync, including zero-loss migration from `v1.6.x`.

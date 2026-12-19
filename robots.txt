@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sahilkumar337.github.io/AniPlay/sitemap.xml

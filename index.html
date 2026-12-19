@@ -5,7 +5,82 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AniPlay: Ad-free anime streaming for Android</title>
   <meta name="description" content="Download AniPlay v5.0.0 APK for Android. Watch subbed and dubbed anime in a native Media3 player with live Sub Sync, dual-server switching, and offline MP4 downloads.">
+  <link rel="canonical" href="https://sahilkumar337.github.io/AniPlay/">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <meta name="theme-color" content="#05030b">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "AniPlay",
+        "url": "https://sahilkumar337.github.io/AniPlay/",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Android 8.0+",
+        "softwareVersion": "5.0.0",
+        "fileSize": "66.3 MB",
+        "downloadUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk",
+        "installUrl": "https://sahilkumar337.github.io/AniPlay/#install",
+        "description": "Open-source native Android anime streaming app built with React Native and Media3 ExoPlayer featuring subbed and dubbed playback, 1-tap Server 1 & 2 failover, live Sub Sync offset, automatic local-timezone airing schedules, and offline MP4 + SRT downloads.",
+        "screenshot": [
+          "https://sahilkumar337.github.io/AniPlay/assets/screen-home.jpg",
+          "https://sahilkumar337.github.io/AniPlay/assets/screen-detail.jpg",
+          "https://sahilkumar337.github.io/AniPlay/assets/screen-episodes.jpg",
+          "https://sahilkumar337.github.io/AniPlay/assets/screen-player.jpg",
+          "https://sahilkumar337.github.io/AniPlay/assets/screen-clean.jpg"
+        ],
+        "author": {
+          "@type": "Person",
+          "name": "Sahil Kumar"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Why does Chrome or Android show a warning for APK files?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Android and Chrome trigger that generic warning on every APK downloaded outside the Play Store. You can inspect the complete public source code and signed releases anytime under SahilKumar337/AniPlay on GitHub."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Will updating from v1.6.1 keep my watchlist and episode history?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. First launch automatically runs a zero-loss legacy bridge importing local watchlists, favorites, watch progress, settings, and signed-in cloud credentials cleanly into native v5 storage."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What should I tap if a video pauses or subtitles go slightly out of sync?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Tap Server 2 right inside the player panel to hot-swap streams without reloading or losing your timestamp. Use the top-right Sub Sync button inside the player whenever dialogue needs minor subtitle timing adjustments."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Do I have to create an account or pay for any features?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Every streaming, download, schedule, and Sub Sync feature is 100% free and works immediately as a guest. Signing in or linking AniList is completely optional for cross-device backup."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="AniPlay">
@@ -156,7 +231,7 @@
           <span class="marquee-item"><i></i>1-Tap Server 1 &amp; Server 2</span>
           <span class="marquee-item"><i></i>Live Sub Sync (+/- Offset)</span>
           <span class="marquee-item"><i></i>Offline MP4 + SRT Vault</span>
-          <span class="marquee-item"><i></i>IST Local Airing Schedule</span>
+          <span class="marquee-item"><i></i>Auto Local Timezone Schedule</span>
           <span class="marquee-item"><i></i>Picture-in-Picture Mode</span>
           <span class="marquee-item"><i></i>Zero-Loss v1.6.x Migration</span>
         </div>
@@ -166,7 +241,7 @@
           <span class="marquee-item"><i></i>1-Tap Server 1 &amp; Server 2</span>
           <span class="marquee-item"><i></i>Live Sub Sync (+/- Offset)</span>
           <span class="marquee-item"><i></i>Offline MP4 + SRT Vault</span>
-          <span class="marquee-item"><i></i>IST Local Airing Schedule</span>
+          <span class="marquee-item"><i></i>Auto Local Timezone Schedule</span>
           <span class="marquee-item"><i></i>Picture-in-Picture Mode</span>
           <span class="marquee-item"><i></i>Zero-Loss v1.6.x Migration</span>
         </div>
@@ -190,8 +265,8 @@
             <button type="button" class="tour-step is-active" role="tab" data-screen-index="0" aria-selected="true" data-reveal-item>
               <span class="tour-step__num">01</span>
               <span>
-                <span class="tour-step__title">Anime Detail &amp; IST Airing Countdown</span>
-                <span class="tour-step__desc">See upcoming episode drops in your local Indian Standard Time, enable airing reminders, browse related seasons, and read community comments.</span>
+                <span class="tour-step__title">Anime Detail &amp; Local Airing Countdown</span>
+                <span class="tour-step__desc">See upcoming episode drops converted automatically to your phone's local timezone, enable airing reminders, browse related seasons, and read community comments.</span>
               </span>
             </button>
 
@@ -311,16 +386,16 @@
             </div>
           </article>
 
-          <!-- Tile 4: Local IST Schedule -->
+          <!-- Tile 4: Auto Local Schedule -->
           <article class="bento-card bento-card--third glass-shell" data-reveal-item>
             <div>
               <span class="bento-card__eyebrow">04 · Local Airing Radar</span>
-              <h3 class="bento-card__title">Automatic IST schedule</h3>
-              <p class="bento-card__desc">No mental Japan-time conversions. Follow daily drops with exact local reminders and unread bell alerts.</p>
+              <h3 class="bento-card__title">Auto local timezone schedule</h3>
+              <p class="bento-card__desc">Automatically converts Japan broadcast drops into your phone's own timezone with reminders and unread bell alerts.</p>
             </div>
             <div class="hex-dots-bg">
               <div class="chip-row">
-                <span class="pill-tag pill-tag--violet">Fri · 7:30 PM IST</span>
+                <span class="pill-tag pill-tag--violet">Device Time · Auto</span>
                 <span class="pill-tag">Reminder Ready</span>
               </div>
             </div>
