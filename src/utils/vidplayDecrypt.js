@@ -11,7 +11,7 @@
  *         No AES encryption — protection is in request signing (like MegaPlay HMAC).
  */
 
-import { CapacitorHttp, Capacitor } from '@capacitor/core';
+import { CapacitorHttp, Capacitor } from './nativeHttp.js';
 
 export const VIDPLAY_DOMAINS = [
   'vidplay.online', 'vidplay.site', 'vidtube.site', 'vidtube.online',
@@ -48,11 +48,8 @@ async function vidplayFetch(url, headers = {}, timeoutMs = 5000) {
     throw new Error(`HTTP ${resp.status}`);
   }
 
-  const isLocal = typeof window !== 'undefined' &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-  const fetchUrl = isLocal
-    ? `/api/scrape?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(headers['Referer'] || '')}`
-    : url;
+  const baseProxy = '';
+  const fetchUrl = `${baseProxy}/api/scrape?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(headers['Referer'] || '')}`;
   const res = await fetch(fetchUrl, { headers: defaultHeaders, signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.text();

@@ -10,7 +10,18 @@
  * - MAL-Sync cloud cross-reference fallback
  */
 
-import aninekoCatalog from '../data/aninekoCatalog.js';
+let _aninekoCatalog = null;
+function getAninekoCatalog() {
+  if (!_aninekoCatalog) {
+    try {
+      const mod = require('../data/aninekoCatalog.js');
+      _aninekoCatalog = mod?.default || mod || [];
+    } catch {
+      _aninekoCatalog = [];
+    }
+  }
+  return _aninekoCatalog;
+}
 
 export const VERIFIED_SLUGS_KEY = 'aniplay_verified_slugs_v2';
 export const VERIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -21,52 +32,101 @@ if (typeof localStorage !== 'undefined') {
     if (localStorage.getItem('aniplay_verified_slugs_v1')) {
       localStorage.removeItem('aniplay_verified_slugs_v1');
     }
-    // Purge poisoned Spy x Family Cour 2 (142838) and mismapped cache keys
+    // Purge poisoned Spy x Family Cour 2 (142838), Iceblade Sorcerer II (212503), and mismapped cache keys
     const poisonedKeys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.includes('142838') || k.includes('oshi_no_ko_142838'))) {
+      if (k && (
+        k.includes('142838') ||
+        k.includes('oshi_no_ko_142838') ||
+        k.includes('212503') ||
+        k.includes('iceblade_sorcerer_shall_rule_the_world_ii')
+      )) {
         poisonedKeys.push(k);
       }
     }
     poisonedKeys.forEach(k => localStorage.removeItem(k));
 
+    // One-time sanitization for poisoned AniKoto slugs and dead server mappings
+    if (!localStorage.getItem('aniplay_koto_sanitize_v2')) {
+      const deadOrWrongKotoSlugs = [
+        'one-punch-man-2nd-season-commemorative-special-cra29',
+        'the-do-over-damsel-conquers-the-dragon-emperor-59odz',
+        'demon-slayer-kimetsu-no-yaiba-8ea4p',
+        'sword-art-online-c6fbv',
+        'dandadan-m3o4v',
+        'wind-breaker-5yly8',
+      ];
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (k.startsWith('anisearch_v2_koto_') || k.startsWith('koto_ep_') || k.startsWith('koto_int_id_')) {
+          const val = localStorage.getItem(k) || '';
+          if (deadOrWrongKotoSlugs.some(bad => k.includes(bad) || val.includes(bad))) {
+            localStorage.removeItem(k);
+          }
+        } else if (k.startsWith('stream_v32_cache_164299-') || k.startsWith('stream_v32_cache_97668-') || k.startsWith('aniplay_slugmap_v1_164299') || k.startsWith('aniplay_slugmap_v1_97668')) {
+          localStorage.removeItem(k);
+        }
+      }
+      localStorage.setItem('aniplay_koto_sanitize_v2', '1');
+    }
+
     // Also check aniplay_verified_slugs_v2
     const v2Raw = localStorage.getItem('aniplay_verified_slugs_v2');
     if (v2Raw) {
       const v2Store = JSON.parse(v2Raw);
-      if (v2Store['142838']) {
-        delete v2Store['142838'];
+      let changed = false;
+      for (const badId of ['142838', '164299', '97668']) {
+        if (v2Store[badId]) {
+          delete v2Store[badId];
+          changed = true;
+        }
+      }
+      for (const id in v2Store) {
+        if (v2Store[id]?.animesalt || v2Store[id]?.animedekho) {
+          delete v2Store[id].animesalt;
+          delete v2Store[id].animedekho;
+          changed = true;
+        }
+      }
+      if (changed) {
         localStorage.setItem('aniplay_verified_slugs_v2', JSON.stringify(v2Store));
       }
     }
   } catch {}
 }
 
-// Fast in-memory catalog hash maps
+// Lazy in-memory catalog hash maps (built on first slug lookup instead of module load)
+let _slugCatalogBuilt = false;
 const CATALOG_SLUG_MAP = new Map();
 const CATALOG_NORM_TITLE_MAP = new Map();
 const CATALOG_INVERTED_TOKENS = new Map();
 
-for (const item of (aninekoCatalog || [])) {
-  CATALOG_SLUG_MAP.set(item.slug, item);
+function ensureSlugCatalog() {
+  if (_slugCatalogBuilt) return;
+  _slugCatalogBuilt = true;
+  const aninekoCatalog = getAninekoCatalog();
+  for (const item of (aninekoCatalog || [])) {
+    CATALOG_SLUG_MAP.set(item.slug, item);
 
-  const tNorm = norm(item.title);
-  if (tNorm) {
-    if (!CATALOG_NORM_TITLE_MAP.has(tNorm)) CATALOG_NORM_TITLE_MAP.set(tNorm, []);
-    CATALOG_NORM_TITLE_MAP.get(tNorm).push(item);
-  }
+    const tNorm = norm(item.title);
+    if (tNorm) {
+      if (!CATALOG_NORM_TITLE_MAP.has(tNorm)) CATALOG_NORM_TITLE_MAP.set(tNorm, []);
+      CATALOG_NORM_TITLE_MAP.get(tNorm).push(item);
+    }
 
-  const jNorm = norm(item.jp);
-  if (jNorm && jNorm !== tNorm) {
-    if (!CATALOG_NORM_TITLE_MAP.has(jNorm)) CATALOG_NORM_TITLE_MAP.set(jNorm, []);
-    CATALOG_NORM_TITLE_MAP.get(jNorm).push(item);
-  }
+    const jNorm = norm(item.jp);
+    if (jNorm && jNorm !== tNorm) {
+      if (!CATALOG_NORM_TITLE_MAP.has(jNorm)) CATALOG_NORM_TITLE_MAP.set(jNorm, []);
+      CATALOG_NORM_TITLE_MAP.get(jNorm).push(item);
+    }
 
-  const words = new Set([...tNorm.split(' '), ...jNorm.split(' ')].filter(w => w.length > 2));
-  for (const w of words) {
-    if (!CATALOG_INVERTED_TOKENS.has(w)) CATALOG_INVERTED_TOKENS.set(w, []);
-    CATALOG_INVERTED_TOKENS.get(w).push(item);
+    const words = new Set([...tNorm.split(' '), ...jNorm.split(' ')].filter(w => w.length > 2));
+    for (const w of words) {
+      if (!CATALOG_INVERTED_TOKENS.has(w)) CATALOG_INVERTED_TOKENS.set(w, []);
+      CATALOG_INVERTED_TOKENS.get(w).push(item);
+    }
   }
 }
 
@@ -106,23 +166,67 @@ export function cleanAnimeTitle(title) {
 
 export function extractSeasonNumber(text) {
   if (!text) return 1;
-  const s = text.toLowerCase();
+  if (typeof text !== 'string') {
+    text = text.title || text.name || text.english || text.romaji || text.slug || String(text);
+  }
+
+  // 1. Normalize Unicode Roman Numerals (U+2160 to U+2169 and lowercase U+2170 to U+2179)
+  let s = String(text)
+    .replace(/[\u2160\u2170]/g, ' I ')
+    .replace(/[\u2161\u2171]/g, ' II ')
+    .replace(/[\u2162\u2172]/g, ' III ')
+    .replace(/[\u2163\u2173]/g, ' IV ')
+    .replace(/[\u2164\u2174]/g, ' V ')
+    .replace(/[\u2165\u2175]/g, ' VI ')
+    .replace(/[\u2166\u2176]/g, ' VII ')
+    .replace(/[\u2167\u2177]/g, ' VIII ')
+    .replace(/[\u2168\u2178]/g, ' IX ')
+    .replace(/[\u2169\u2179]/g, ' X ')
+    .toLowerCase();
+
+  // 2. Japanese Season Markers (第2期, 2期, 第2部, シーズン2)
   let m;
-  if ((m = s.match(/\bseason\s*(\d+)\b/))) return parseInt(m[1], 10);
-  if ((m = s.match(/\b(\d+)(?:st|nd|rd|th)\s+season\b/))) return parseInt(m[1], 10);
-  if ((m = s.match(/\bs(\d+)\b/))) return parseInt(m[1], 10);
-  if (/\b(4th season|season 4|final season|the final season|\biv\b)\b/.test(s)) return 4;
-  if (/\b(3rd season|season 3|\biii\b)\b/.test(s)) return 3;
-  if (/\b(2nd season|season 2|\bii\b)\b/.test(s)) return 2;
+  if ((m = s.match(/(?:第|season|シーズン)\s*(\d+)\s*(?:期|部)?/i))) return parseInt(m[1], 10);
+  if ((m = s.match(/(\d+)\s*期/))) return parseInt(m[1], 10);
 
-  // Clean auxiliary tags (dub, sub, tv, etc.)
-  const clean = s.replace(/\b(dub|sub|uncensored|uncut|tv|movie|ova|ona|special|recap|film|series|audio|multi)\b/g, '').trim();
+  // 3. Explicit English Season phrases
+  if ((m = s.match(/\bseason\s*(\d+)\b/i))) return parseInt(m[1], 10);
+  if ((m = s.match(/\b(\d+)(?:st|nd|rd|th)\s+season\b/i))) return parseInt(m[1], 10);
+  if ((m = s.match(/\bs(\d+)\b/i))) return parseInt(m[1], 10);
 
-  // If the number is an identifier (e.g. "No. 8", "Number 8", "#8", "8-gou"), it is NOT a season!
-  if (/(?:^|[\s_.-])(?:no|number|num|#)\s*\.?\s*\d+(?:nd|rd|th|st)?$/i.test(clean)) return 1;
-  if (/(?:^|[\s_.-])\d+\s*[-_]?\s*gou\b/i.test(clean)) return 1;
+  // 4. Final Season indicator (AoT Final Season is Season 4)
+  if (/\b(the final season|final season)\b/i.test(s)) {
+    return 4; // Standard convention for final season
+  }
 
-  // Check trailing digit after clean title (e.g. "Oshi no Ko 2", "Solo Leveling 2")
+  // 5. Part / Cour normalization (Streaming sites treat "Part 2" / "Cour 2" as Season 2)
+  if ((m = s.match(/\b(?:part|cour)\s*(\d+)\b/i))) {
+    const p = parseInt(m[1], 10);
+    if (p >= 2 && p <= 10) return p;
+  }
+
+  // 6. Roman Numerals in title or slug (handles "Title II", "title-ii-afe13", "Title V", "Overlord IV")
+  // Replace hyphens and underscores with spaces to evaluate word boundaries in slugs cleanly
+  const spaced = s.replace(/[-_.]/g, ' ');
+  if (/\b(x|season 10|10th season)\b/i.test(spaced)) return 10;
+  if (/\b(ix|season 9|9th season)\b/i.test(spaced)) return 9;
+  if (/\b(viii|season 8|8th season)\b/i.test(spaced)) return 8;
+  if (/\b(vii|season 7|7th season)\b/i.test(spaced)) return 7;
+  if (/\b(vi|season 6|6th season)\b/i.test(spaced)) return 6;
+  if (/\b(v|season 5|5th season)\b/i.test(spaced)) return 5;
+  if (/\b(iv|season 4|4th season)\b/i.test(spaced)) return 4;
+  if (/\b(iii|season 3|3rd season)\b/i.test(spaced)) return 3;
+  if (/\b(ii|season 2|2nd season)\b/i.test(spaced)) return 2;
+
+  // 7. Clean auxiliary tags (dub, sub, tv, etc.)
+  const clean = spaced.replace(/\b(dub|sub|uncensored|uncut|tv|movie|ova|ona|special|recap|film|series|audio|multi)\b/g, '').trim();
+
+  // If the number is an identifier (e.g. "No. 8", "Number 8", "#8", "8-gou", "86"), it is NOT a season!
+  if (/(?:^|\s)(?:no|number|num|#)\s*\.?\s*\d+(?:nd|rd|th|st)?$/i.test(clean)) return 1;
+  if (/\b\d+\s*[-_]?\s*gou\b/i.test(clean)) return 1;
+  if (/^\d+$/.test(clean)) return 1; // Pure number titles like "86"
+
+  // 8. Trailing digit after clean title (e.g. "Oshi no Ko 2", "Solo Leveling 2")
   if ((m = clean.match(/\b(\d+)(?:nd|rd|th|st)?$/))) {
     const num = parseInt(m[1], 10);
     if (num >= 2 && num <= 10) return num;
@@ -133,7 +237,10 @@ export function extractSeasonNumber(text) {
 
 export function extractPartNumber(text) {
   if (!text) return 0;
-  const s = text.toLowerCase();
+  if (typeof text !== 'string') {
+    text = text.title || text.name || text.english || text.romaji || text.slug || String(text);
+  }
+  const s = String(text).toLowerCase();
   let m;
   if ((m = s.match(/\bpart\s*(\d+)\b/))) return parseInt(m[1], 10);
   if ((m = s.match(/\bcour\s*(\d+)\b/))) return parseInt(m[1], 10);
@@ -142,12 +249,14 @@ export function extractPartNumber(text) {
 
 export function isMovieIndicator(text) {
   if (!text) return false;
-  return /\b(movie|film|gekijouban)\b/i.test(text);
+  const s = typeof text === 'string' ? text : (text.title || text.slug || String(text));
+  return /\b(movie|film|gekijouban)\b/i.test(s);
 }
 
 export function isSpecialIndicator(text) {
   if (!text) return false;
-  return /\b(special|specials|ova|ona|recap|mini|chibi|summary|preview|side\s*story|break\s*time)\b/i.test(text);
+  const s = typeof text === 'string' ? text : (text.title || text.slug || String(text));
+  return /\b(special|specials|ova|ona|recap|mini(?:\s*anime)?|chibi|summary|digest|preview|side\s*story|break\s*time|chronicle|commemorative|picture\s*drama|omake|oad|episode\s*0|prologue)\b/i.test(s);
 }
 
 // ─── 3. Similarity Metrics ───
@@ -268,22 +377,29 @@ function normalizeTitleForSim(str) {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-export function calculateMatchScore(candidate, queryTitle, isMovie = false) {
+export function calculateMatchScore(candidate, queryTitle, isMovie = false, targetMeta = null) {
   if (!candidate || !queryTitle) return 0;
 
-  const candTitle = candidate.title || '';
-  const candJp = candidate.jp || '';
-  const candSlug = candidate.slug || '';
+  const candObj = typeof candidate === 'string'
+    ? { title: candidate.replace(/[-_.]/g, ' '), slug: candidate }
+    : candidate;
+
+  const qTitle = typeof queryTitle === 'string'
+    ? queryTitle
+    : (queryTitle.title || queryTitle.english || queryTitle.romaji || '');
+
+  if (!qTitle) return 0;
+
+  const candTitle = candObj.title || '';
+  const candJp = candObj.jp || '';
+  const candSlug = candObj.slug || '';
   const fullCandText = `${candTitle} ${candJp} ${candSlug}`;
 
-  // Direct exact match bypass
-  if (norm(candTitle) === norm(queryTitle)) return 1.0;
-
-  // 1. Strict Season & Part Guard
-  const candSeason = extractSeasonNumber(fullCandText);
-  const querySeason = extractSeasonNumber(queryTitle);
-  const candPart = extractPartNumber(fullCandText);
-  const queryPart = extractPartNumber(queryTitle);
+  // 1. Strict Season & Part Guard (Evaluated BEFORE exact match bypass to prevent cross-season contamination)
+  const candSeason = candObj.season || extractSeasonNumber(fullCandText);
+  const querySeason = targetMeta?.season || extractSeasonNumber(qTitle);
+  const candPart = candObj.part || extractPartNumber(fullCandText);
+  const queryPart = targetMeta?.part || extractPartNumber(qTitle);
 
   // If both have explicit part numbers (e.g. Part 1 vs Part 2), they MUST match!
   if (candPart > 0 && queryPart > 0 && candPart !== queryPart) {
@@ -293,32 +409,76 @@ export function calculateMatchScore(candidate, queryTitle, isMovie = false) {
   // Cross-compatibility between "Part X" and "Season X" / "Xnd Season"
   // Streaming sites frequently title cours as "2nd Season" while AniList titles them "Part 2"
   if (queryPart > 0 && candPart === 0) {
-    const isSeasonPartCompatible = (candSeason === queryPart) || (querySeason === candSeason && querySeason > 1);
+    const isSeasonPartCompatible = (candSeason === queryPart) || (querySeason === candSeason && querySeason > 1) || (targetMeta?.year && candObj.year && Math.abs(candObj.year - targetMeta.year) <= 1);
     if (!isSeasonPartCompatible) return 0;
   } else if (candPart > 0 && queryPart === 0) {
-    const isSeasonPartCompatible = (querySeason === candPart) || (querySeason === candSeason && candSeason > 1);
+    const isSeasonPartCompatible = (querySeason === candPart) || (querySeason === candSeason && candSeason > 1) || (targetMeta?.year && candObj.year && Math.abs(candObj.year - targetMeta.year) <= 1);
     if (!isSeasonPartCompatible) return 0;
   } else {
     if (candSeason !== querySeason) return 0;
   }
 
-  // 3. Strict Movie vs TV Series Guard
-  const candIsMovie = isMovieIndicator(fullCandText);
-  const queryIsMovie = Boolean(isMovie || isMovieIndicator(queryTitle));
+  // 2. Strict Release Year Verification Guard (prevents matching sequels/prequels separated by years)
+  if (candObj.year && targetMeta?.year) {
+    const candYr = Number(candObj.year);
+    const targetYr = Number(targetMeta.year);
+    if (candYr > 1900 && targetYr > 1900 && Math.abs(candYr - targetYr) > 1) {
+      return 0; // Year mismatch (e.g. 2020 vs 2023 or 2023 vs 2026)
+    }
+  }
+
+  // 3. Strict Movie vs TV Series Guard (MUST run BEFORE exact/part bypass!)
+  const candIsMovie = candObj.format === 'MOVIE' || isMovieIndicator(fullCandText);
+  const queryIsMovie = Boolean(isMovie || targetMeta?.format === 'MOVIE' || isMovieIndicator(qTitle));
   if (candIsMovie !== queryIsMovie) return 0;
 
-  // 4. Strict Special / OVA / Recap / Mini-Anime Guard
-  const candIsSpecial = isSpecialIndicator(fullCandText);
-  const queryIsSpecial = isSpecialIndicator(queryTitle);
+  // 4. Strict Special / OVA / Recap / Mini-Anime Guard (MUST run BEFORE exact/part bypass!)
+  const candIsSpecial = candObj.format === 'SPECIAL' || candObj.format === 'OVA' || isSpecialIndicator(fullCandText);
+  const queryIsSpecial = targetMeta?.format === 'SPECIAL' || targetMeta?.format === 'OVA' || isSpecialIndicator(qTitle);
   if (candIsSpecial !== queryIsSpecial) return 0;
 
-  const qTokens = getSignificantTokens(queryTitle);
+  // Direct exact match bypass (Guarded by Season, Part, Year, Format, and Special/Mini above)
+  if (norm(candTitle) === norm(qTitle)) return 1.0;
+  if (candJp && (norm(candJp) === norm(qTitle) || (targetMeta?.romaji && norm(candJp) === norm(targetMeta.romaji)))) {
+    return 1.0;
+  }
+
+  // Bilingual / Multi-part Title Support (e.g. "Demon Slayer: Kimetsu no Yaiba" vs "Kimetsu no Yaiba" or "Demon Slayer")
+  // Never bypass when the other side of a hyphen/colon introduces a distinct spin-off/arc/part clause absent from the query.
+  const queryHasColon = /[:–—~|]/.test(qTitle);
+  const candParts = candTitle.split(/\s*[:–—\-~|]\s*/).filter(Boolean);
+  if (candParts.length > 1) {
+    for (let idx = 0; idx < candParts.length; idx++) {
+      const part = candParts[idx];
+      const otherParts = candParts.filter((_, j) => j !== idx).join(' ');
+      if (isSpecialIndicator(otherParts) && !queryIsSpecial) continue;
+      if (isMovieIndicator(otherParts) && !queryIsMovie) continue;
+      const np = norm(part);
+      const nq = norm(qTitle);
+      if (np && nq && (np === nq || tokenSimilarity(np, nq) >= 0.88 || diceSimilarity(np, nq) >= 0.88)) {
+        // If candidate adds extra subtitle tokens (e.g. spin-off / sub-arc) not in query or target romaji, require full scoring below unless bilingual pair
+        const qAllNorm = `${nq} ${norm(targetMeta?.romaji || '')}`;
+        const otherSig = getSignificantTokens(otherParts);
+        const isSpinOffSuffix = !queryHasColon && otherSig.length > 0 && otherSig.every(t => !qAllNorm.includes(t)) && candTitle.includes(' - ');
+        if (!isSpinOffSuffix) return 0.96;
+      }
+    }
+  }
+  const qParts = qTitle.split(/\s*[:–—\-~|]\s*/).filter(Boolean);
+  if (qParts.length > 1) {
+    for (const part of qParts) {
+      if (norm(part) === norm(candTitle)) return 0.96;
+      if (tokenSimilarity(norm(part), norm(candTitle)) >= 0.88 || diceSimilarity(norm(part), norm(candTitle)) >= 0.88) return 0.96;
+    }
+  }
+
+  const qTokens = getSignificantTokens(qTitle);
   const cTokens = getSignificantTokens(fullCandText);
 
   // 5. Strict Subtitle / Sequel Distinction Guard
   // If query has a subtitle or arc name (e.g. "Sword Art Online: Alicization", "Fullmetal Alchemist: Brotherhood"),
   // the candidate MUST contain the distinctive subtitle tokens!
-  const querySubtitleParts = queryTitle.split(/[:–—~|]/).slice(1);
+  const querySubtitleParts = qTitle.split(/[:–—~|]/).slice(1);
   if (querySubtitleParts.length > 0) {
     const subtitleText = querySubtitleParts.join(' ');
     const subTokens = getSignificantTokens(subtitleText);
@@ -340,21 +500,20 @@ export function calculateMatchScore(candidate, queryTitle, isMovie = false) {
       }
     }
     const coverageRatio = matchedTokens / qTokens.length;
-    const minRequired = qTokens.length <= 2 ? 1.0 : 0.75;
+    const minRequired = qTokens.length <= 2 ? 1.0 : (qTokens.length >= 5 ? 0.55 : 0.70);
     if (coverageRatio < minRequired) return 0;
   }
 
   // 7. Subtitle / Spinoff Guard (Reverse)
   // If query does NOT have a subtitle (no colon or dash), but candidate has extra subtitle words,
   // penalize score unless the colon is merely separating a season/part label (e.g. "Eighty Six: 2nd Season")
-  const queryHasColon = /[:–—~|]/.test(queryTitle);
   const candHasColon = /[:–—~|]/.test(candTitle);
   const candColonIsSeason = /[:–—~|]\s*(?:season|\d+(?:st|nd|rd|th)?\s+season|part|cour)\b/i.test(candTitle);
   const spinoffPenalty = (!queryHasColon && candHasColon && !candColonIsSeason) ? 0.20 : 0;
 
   // 8. Mathematical Scoring (Normalized for numbers, season/part variants)
   const normCand = normalizeTitleForSim(candTitle);
-  const normQuery = normalizeTitleForSim(queryTitle);
+  const normQuery = normalizeTitleForSim(qTitle);
   const normJp = candJp ? normalizeTitleForSim(candJp) : '';
 
   const scoreEng = Math.max(
@@ -367,7 +526,7 @@ export function calculateMatchScore(candidate, queryTitle, isMovie = false) {
     tokenSimilarity(normJp, normQuery)
   ) : 0;
 
-  const querySlug = norm(queryTitle).replace(/\s+/g, '-');
+  const querySlug = norm(qTitle).replace(/\s+/g, '-');
   const scoreSlug = diceSimilarity(candSlug, querySlug);
 
   const rawScore = Math.max(scoreEng, scoreJp, scoreSlug);
@@ -535,10 +694,12 @@ export function generateSearchQueries(title, allTitles = [], language = 'english
 // ─── 6. Master Pre-Indexed Mappings (Industry Benchmark) ───
 
 export const INDUSTRY_MAPPINGS = {
+  // Kaiju No. 8
+  '153288': { neko: 'kaiju-no-8', anikoto: 'kaiju-no-8', waves: 'kaijuu-8-gou-73892' },
+
   // Crowned in a Hundred Days (Bai Ri Cheng Wang)
   '213484': { neko: 'crowned-in-a-hundred-days', anikoto: 'crowned-in-a-hundred-days', anikotoId: '8906', waves: 'bai-ri-cheng-wang-82689' },
 
-  // ONE PIECE (1100+ episodes — instant index lookup)
   '21': { neko: 'one-piece', anikoto: 'one-piece-odmau', anikotoId: '1642', waves: 'one-piece-ov8' },
 
   // Naruto & Shippuden
@@ -554,12 +715,12 @@ export const INDUSTRY_MAPPINGS = {
   '131681': { neko: 'attack-on-titan-final-season-part-2' },
 
   // Demon Slayer (Kimetsu no Yaiba)
-  '101922': { neko: 'demon-slayer-kimetsu-no-yaiba', anikoto: 'demon-slayer-kimetsu-no-yaiba-8ea4p' },
-  '112151': { neko: 'demon-slayer-movie-mugen-train', anikoto: 'demon-slayer-movie-mugen-train-8ea4p' },
+  '101922': { neko: 'demon-slayer-kimetsu-no-yaiba', anikoto: 'demon-slayer-kimetsu-no-yaiba-rzepv' },
+  '112151': { neko: 'demon-slayer-movie-mugen-train', waves: 'kimetsu-no-yaiba-movie-mugen-ressha-hen-77729', anikoto: 'demon-slayer-movie-mugen-train-8ea4p' },
   '129874': { neko: 'the-demon-slayer-kimetsu-no-yaiba-mugen-train-arc-tv', anikoto: 'the-demon-slayer-kimetsu-no-yaiba-mugen-train-arc-tv-jsqtn' },
-  '142329': { neko: 'demon-slayer-entertainment-district-arc', anikoto: null },
+  '142329': { neko: 'demon-slayer-entertainment-district-arc', anikoto: 'demon-slayer-entertainment-district-arc-bl5lk' },
   '145139': { neko: 'demon-slayer-kimetsu-no-yaiba-swordsmith-village-arc', anikoto: null },
-  '166240': { neko: 'demon-slayer-kimetsu-no-yaiba-hashira-training-arc', anikoto: null },
+  '166240': { neko: 'demon-slayer-kimetsu-no-yaiba-hashira-training-arc', anikoto: 'demon-slayer-kimetsu-no-yaiba-hashira-training-arc-ygk70' },
 
   // JUJUTSU KAISEN
   '113415': { neko: 'jujutsu-kaisen-tv', anikoto: 'jujutsu-kaisen-tv-8ssye', waves: 'jujutsu-kaisen-78052' },
@@ -592,6 +753,15 @@ export const INDUSTRY_MAPPINGS = {
   '151807': { neko: 'solo-leveling', anikoto: 'solo-leveling-ilh08' },
   '175841': { neko: 'solo-leveling-season-2-arise-from-the-shadow' },
 
+  // The Iceblade Sorcerer Shall Rule the World (Season 1)
+  '148110': { neko: 'the-iceblade-sorcerer-shall-rule-the-world', anikoto: 'the-iceblade-sorcerer-shall-rule-the-world-ph8l5', waves: 'the-iceblade-sorcerer-shall-rule-the-world-18335' },
+  '148116': { neko: 'the-iceblade-sorcerer-shall-rule-the-world', anikoto: 'the-iceblade-sorcerer-shall-rule-the-world-ph8l5', waves: 'the-iceblade-sorcerer-shall-rule-the-world-18335' },
+  '51711':  { neko: 'the-iceblade-sorcerer-shall-rule-the-world', anikoto: 'the-iceblade-sorcerer-shall-rule-the-world-ph8l5', waves: 'the-iceblade-sorcerer-shall-rule-the-world-18335' }, // MAL S1
+
+  // The Iceblade Sorcerer Shall Rule the World II (Season 2)
+  '212503': { neko: 'the-iceblade-sorcerer-shall-rule-the-world-ii', anikoto: 'the-iceblade-sorcerer-shall-rule-the-world-ii-afe13', anikotoId: '9044', waves: 'hyouken-no-majutsushi-ga-sekai-wo-suberu-ii-82809' },
+  '64254':  { neko: 'the-iceblade-sorcerer-shall-rule-the-world-ii', anikoto: 'the-iceblade-sorcerer-shall-rule-the-world-ii-afe13', anikotoId: '9044', waves: 'hyouken-no-majutsushi-ga-sekai-wo-suberu-ii-82809' }, // MAL S2
+
   // Chainsaw Man
   '127230': { neko: 'chainsaw-man-the-compilation', anikoto: 'chainsaw-man-efeig' },
 
@@ -618,15 +788,24 @@ export const INDUSTRY_MAPPINGS = {
   '136430': { neko: 'vinland-saga-2nd-season', anikoto: null },
 
   // Sword Art Online & Black Clover
-  '11757': { neko: 'sword-art-online', anikoto: 'sword-art-online-c6fbv' },
+  '11757': { neko: 'sword-art-online', anikoto: 'sword-art-online-cn0ui' },
   '97940': { neko: 'black-clover', anikoto: 'black-clover-g7tjy' },
+
+  // Overgeared & Jueshi Zhan Hun (Peerless Battle Spirit)
+  '212888': { neko: 'overgeared', waves: 'tempal-item-no-chikara-82753', anikoto: 'overgeared-a487c', anikotoId: '9030' },
+  '57421':  { neko: 'overgeared', waves: 'tempal-item-no-chikara-82753', anikoto: 'overgeared-a487c', anikotoId: '9030' }, // MAL
+  '64340':  { neko: 'overgeared', waves: 'tempal-item-no-chikara-82753', anikoto: 'overgeared-a487c', anikotoId: '9030' },
+  '213188': { waves: 'jueshi-zhan-hun-81486' },
+  '64388':  { waves: 'jueshi-zhan-hun-81486' },
+  '172192': { neko: 'a-returners-magic-should-be-special-season-2', waves: 'kikansha-no-mahou-wa-tokubetsu-desu-2nd-season-82807', anikoto: 'a-returner-s-magic-should-be-special-season-2', anikotoId: '8869' },
+  '57612':  { neko: 'a-returners-magic-should-be-special-season-2', waves: 'kikansha-no-mahou-wa-tokubetsu-desu-2nd-season-82807', anikoto: 'a-returner-s-magic-should-be-special-season-2', anikotoId: '8869' },
 
   // Frieren
   '154587': { neko: 'frieren-beyond-journeys-end', anikoto: 'frieren-beyond-journey-s-end-c6fbj', waves: 'sousou-no-frieren-74577' },
 
   // One-Punch Man
   '21087': { neko: 'one-punch-man', anikoto: 'one-punch-man-jylym' },
-  '97668': { neko: 'one-punch-man-2nd-season', anikoto: 'one-punch-man-2nd-season-commemorative-special-cra29' },
+  '97668': { neko: 'one-punch-man-2nd-season', anikoto: 'one-punch-man-2nd-season-oq6cd' },
 
   // Blue Lock
   '137822': { neko: 'blue-lock' },
@@ -648,8 +827,8 @@ export const INDUSTRY_MAPPINGS = {
   '144647': { neko: 'kaiju-no-8', waves: 'kaijuu-8-gou-77976', anikoto: 'kaiju-no-8-ewvpr', anikotoId: '6089' },
   '153288': { neko: 'kaiju-no-8', waves: 'kaijuu-8-gou-77976', anikoto: 'kaiju-no-8-ewvpr', anikotoId: '6089' },
   '179040': { neko: 'kaiju-no-8-season-2', waves: 'kaijuu-8-gou-2nd-season-82262', anikoto: 'kaiju-no-8-season-2-rhi38' },
-  '171018': { neko: 'dandadan', waves: 'dandadan-82405', anikoto: 'dandadan-m3o4v' },
-  '163270': { neko: 'wind-breaker', waves: 'wind-breaker-82305', anikoto: 'wind-breaker-5yly8' },
+  '171018': { neko: 'dandadan', waves: 'dandadan-82405', anikoto: 'dandadan-lzcmw' },
+  '163270': { neko: 'wind-breaker', waves: 'wind-breaker-82305', anikoto: 'wind-breaker-xly8i' },
   '132405': { neko: 'my-dress-up-darling' },
   '150672': { neko: 'oshi-no-ko', waves: 'oshi-no-ko-18342', anikoto: 'my-star-hg319', anikotoId: '6475' },
   '52034':  { neko: 'oshi-no-ko', waves: 'oshi-no-ko-18342', anikoto: 'my-star-hg319', anikotoId: '6475' }, // MAL
@@ -660,17 +839,17 @@ export const INDUSTRY_MAPPINGS = {
   '146984': { neko: 'konosuba-gods-blessing-on-this-wonderful-world-3' },
 
   // Classics & Legendary Masterpieces
-  '1': { neko: 'cowboy-bebop', waves: 'cowboy-bebop-414', anikoto: 'cowboy-bebop-m20r9' },
-  '223': { neko: 'dragon-ball', waves: 'dragon-ball-68', anikoto: 'dragon-ball-c4j10' },
-  '813': { neko: 'dragon-ball-z', waves: 'dragon-ball-z-69', anikoto: 'dragon-ball-z-7813k' },
-  '21175': { neko: 'dragon-ball-super', waves: 'dragon-ball-super-163', anikoto: 'dragon-ball-super-71329' },
-  '1575': { neko: 'code-geass-lelouch-of-the-rebellion', waves: 'code-geass-hangyaku-no-lelouch-41', anikoto: 'code-geass-lelouch-of-the-rebellion-j9yow' },
-  '2904': { neko: 'code-geass-lelouch-of-the-rebellion-r2', waves: 'code-geass-hangyaku-no-lelouch-r2-42', anikoto: 'code-geass-lelouch-of-the-rebellion-r2-n4yow' },
-  '20605': { neko: 'tokyo-ghoul', waves: 'tokyo-ghoul-760', anikoto: 'tokyo-ghoul-993v2' },
-  '20464': { neko: 'haikyu', waves: 'haikyuu-88', anikoto: 'haikyu-1j92n' },
-  '21507': { neko: 'mob-psycho-100', waves: 'mob-psycho-100-349', anikoto: 'mob-psycho-100-3l412' },
-  '101338': { neko: 'mob-psycho-100-ii', waves: 'mob-psycho-100-ii-350', anikoto: 'mob-psycho-100-ii-m929j' },
-  '140439': { neko: 'mob-psycho-100-iii', waves: 'mob-psycho-100-iii-18151', anikoto: 'mob-psycho-100-iii-z7784' },
+  '1': { neko: 'cowboy-bebop', waves: 'cowboy-bebop-414', anikoto: 'cowboy-bebop-kb7hu' },
+  '223': { neko: 'dragon-ball', waves: 'dragon-ball-68', anikoto: 'dragon-ball-gxrfm' },
+  '813': { neko: 'dragon-ball-z', waves: 'dragon-ball-z-69', anikoto: 'dragon-ball-z-3gzan' },
+  '21175': { neko: 'dragon-ball-super', waves: 'dragon-ball-super-163', anikoto: 'dragon-ball-super-rb3gk' },
+  '1575': { neko: 'code-geass-lelouch-of-the-rebellion', waves: 'code-geass-hangyaku-no-lelouch-41', anikoto: 'code-geass-lelouch-of-the-rebellion-mtskz' },
+  '2904': { neko: 'code-geass-lelouch-of-the-rebellion-r2', waves: 'code-geass-hangyaku-no-lelouch-r2-42', anikoto: 'code-geass-lelouch-of-the-rebellion-r2-l3nj6' },
+  '20605': { neko: 'tokyo-ghoul', waves: 'tokyo-ghoul-760', anikoto: 'tokyo-ghoul-8hixk' },
+  '20464': { neko: 'haikyu', waves: 'haikyuu-88', anikoto: 'haikyu-hua3d' },
+  '21507': { neko: 'mob-psycho-100', waves: 'mob-psycho-100-349', anikoto: 'mob-psycho-100-dxslo' },
+  '101338': { neko: 'mob-psycho-100-ii', waves: 'mob-psycho-100-ii-350', anikoto: 'mob-psycho-100-ii-qigow' },
+  '140439': { neko: 'mob-psycho-100-iii', waves: 'mob-psycho-100-iii-18151', anikoto: 'mob-psycho-100-iii-4ez1e' },
   '116589': { neko: '86', waves: '86-77983', anikoto: '86-nqcoh', anikotoId: '5751' },
   '41457':  { neko: '86', waves: '86-77983', anikoto: '86-nqcoh', anikotoId: '5751' },
   '131586': { neko: 'eighty-six-2nd-season', waves: '86-81410', anikoto: 'eighty-six-2nd-season-v6zlw', anikotoId: '6690' },
@@ -789,7 +968,10 @@ export const INDUSTRY_MAPPINGS = {
   '161645': { neko: 'zom-100-bucket-list-of-the-dead', waves: 'zombie-100-zombie-ni-naru-made-ni-shitai-100-no-koto-82261' },
 
   // Apothecary Diaries
-  '157903': { neko: 'the-apothecary-diaries', waves: 'kusuriya-no-hitorigoto-82262' },
+  '157903': { neko: 'the-apothecary-diaries', waves: 'kusuriya-no-hitorigoto-82262', anikoto: 'the-apothecary-diaries-p4q6s' },
+
+  // Spice and Wolf: Merchant Meets the Wise Wolf (2024 TV)
+  '164299': { anikoto: 'spice-and-wolf-merchant-meets-the-wise-wolf-e7iam', anikotoId: '6091' },
 
   // My Hero Academia (additional)
   '176496': { neko: 'my-hero-academia-season-7-part-2' },
@@ -833,6 +1015,9 @@ export function findExactNekoSlug(anime, isMovie = false) {
   ].filter(t => t && typeof t === 'string');
 
   const isMovieTarget = Boolean(isMovie || anime.format === 'MOVIE');
+
+  // Ensure static catalog index is built only when needed for slug matching
+  ensureSlugCatalog();
 
   // 3. Exact Normalized Title Match (0.001ms)
   for (const t of allTitles) {
@@ -956,6 +1141,17 @@ export function saveVerifiedSlug(animeId, provider, slug, extra = {}) {
     store[idStr][provider] = { slug, ts: Date.now(), ...extra };
     localStorage.setItem(VERIFIED_SLUGS_KEY, JSON.stringify(store));
     console.log(`[SlugEngine] Auto-learned verified slug: ID ${idStr} [${provider}] ➔ "${slug}"`);
+
+    // ⚡ Auto-report verified slug to Cloudflare Edge Worker for all other users
+    const p = (provider || '').toLowerCase();
+    const reportKey = p.includes('koto') ? 'koto' : p.includes('waves') ? 'waves' : 'neko';
+    const payload = { anilistId: parseInt(idStr, 10), [reportKey]: slug };
+    if (extra?.kotoId) payload.kotoId = extra.kotoId;
+    fetch('https://aniplay-slugmap.skr246357.workers.dev/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => {});
   } catch {}
 }
 
@@ -987,31 +1183,61 @@ export function getResolvedMappedSlug(animeId, provider, dynamicMappings = {}) {
   if (!animeId || !provider) return null;
   const idStr = String(animeId);
 
-  // 1. Check pre-indexed ground truth master catalog (instant hit)
-  if (INDUSTRY_MAPPINGS[idStr]?.[provider]) {
-    return INDUSTRY_MAPPINGS[idStr][provider];
+  // Normalize provider names and aliases
+  const provLower = String(provider).toLowerCase();
+  const provKeys = [provLower];
+  if (provLower === 'koto' || provLower === 'anikoto') {
+    provKeys.push('koto', 'anikoto');
+  } else if (provLower === 'waves' || provLower === 'aniwaves') {
+    provKeys.push('waves', 'aniwaves');
+  } else if (provLower === 'neko' || provLower === 'anineko') {
+    provKeys.push('neko', 'anineko');
   }
 
-  // 2. Check Cloudflare D1 edge mapping cache from slugMapClient
+  // 1. Check pre-indexed ground truth master catalog (instant hit on-device — 0ms)
+  const masterEntry = INDUSTRY_MAPPINGS[idStr];
+  if (masterEntry) {
+    for (const k of provKeys) {
+      if (masterEntry[k]) return masterEntry[k];
+    }
+  }
+
+  // 2. Check Cloudflare D1/Worker edge mapping cache from slugMapClient
   try {
-    const rawEdge = localStorage.getItem('aniplay_slugmap_v1');
-    if (rawEdge) {
-      const edgeStore = JSON.parse(rawEdge);
-      const edgeEntry = edgeStore[idStr];
-      if (edgeEntry && edgeEntry[provider]) {
-        return edgeEntry[provider];
+    if (typeof localStorage !== 'undefined') {
+      const rawSingle = localStorage.getItem(`aniplay_slugmap_v1_${idStr}`);
+      if (rawSingle) {
+        const parsed = JSON.parse(rawSingle);
+        const edgeData = parsed?.data || parsed;
+        for (const k of provKeys) {
+          if (edgeData?.[k]) return edgeData[k];
+        }
+      }
+      const rawEdge = localStorage.getItem('aniplay_slugmap_v1');
+      if (rawEdge) {
+        const edgeStore = JSON.parse(rawEdge);
+        const edgeEntry = edgeStore[idStr];
+        if (edgeEntry) {
+          for (const k of provKeys) {
+            if (edgeEntry[k]) return edgeEntry[k];
+          }
+        }
       }
     }
   } catch {}
 
   // 3. Check dynamic runtime mappings (remote config)
-  if (dynamicMappings[idStr]?.[provider]) {
-    return dynamicMappings[idStr][provider];
+  if (dynamicMappings[idStr]) {
+    for (const k of provKeys) {
+      if (dynamicMappings[idStr][k]) return dynamicMappings[idStr][k];
+    }
   }
 
   // 4. Check auto-learned persistent store
-  const autoSlug = getVerifiedSlug(idStr, provider);
-  if (autoSlug) return autoSlug;
+  for (const k of provKeys) {
+    const autoSlug = getVerifiedSlug(idStr, k);
+    if (autoSlug) return autoSlug;
+  }
 
   return null;
 }

@@ -1,4 +1,4 @@
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, registerPlugin } from '../utils/nativeHttp.js';
 import { scrapeEmbedNative, solveCloudflareNative, getCookiesForUrlNative, fetchViaWebViewNative, extractEmbedIdsNative, unpackUniversalJS } from './embedScraper.js';
 import { resolveMegaPlayStream } from '../utils/megaplayDecrypt.js';
 import { resolveVidPlayStream, isVidPlayEmbed } from '../utils/vidplayDecrypt.js';
@@ -24,13 +24,14 @@ import {
   clearVerifiedSlug,
   VERIFIED_SLUGS_KEY
 } from '../utils/slugMatcher.js';
-import { getSlugMapping, batchPrefetchMappings, reportSuccessfulPlay } from '../utils/slugMapClient.js';
+import { getSlugMapping, reportSuccessfulPlay, evictLocalCache } from '../utils/slugMapClient.js';
+import { recordAnimeEpisodeListDubs } from '../utils/animeStreamUtils.js';
 
 
 const isCapacitorApp = typeof window !== 'undefined' && (
-  Capacitor.isNativePlatform() || 
+  Capacitor.isNativePlatform() ||
   (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) ||
-  (!window.location.port && window.location.hostname === 'localhost')
+  (!window.location?.port && window.location?.hostname === 'localhost')
 );
 
 const nativeCookieJar = new Map();
@@ -49,7 +50,7 @@ export async function syncNativeCookies(url) {
 }
 
 export let ANINEKO = 'https://anineko.es';
-export let AW = 'https://aniwaves.ru';
+export let AW = 'https://aniwaves.tv';
 export let ANIMETSU = ''; // DEAD: animetsu.net domain is parked/gone
 export let ANIKOTO = 'https://anikoto.cz';
 
@@ -93,31 +94,37 @@ export function getMappedId(animeId, provider) {
 }
 
 
-const UA = isCapacitorApp 
+const UA = isCapacitorApp
   ? 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36'
   : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
-const STREAM_PROXY = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_STREAM_PROXY_URL) || '';
-const PROXY = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_PROXY_URL) || '';
+const STREAM_PROXY = '';
+const PROXY = '';
 
 function formatProxyUrl(targetUrl, referer) {
-  if (!STREAM_PROXY) return targetUrl;
   const isNative = typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.();
   if (isNative && (STREAM_PROXY.includes('localhost') || STREAM_PROXY.includes('127.0.0.1'))) {
     return targetUrl;
   }
-  const hasQuery = STREAM_PROXY.includes('?');
-  if (hasQuery) {
-    return `${STREAM_PROXY}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+  if (STREAM_PROXY) {
+    const hasQuery = STREAM_PROXY.includes('?');
+    if (hasQuery) {
+      return `${STREAM_PROXY}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+    }
+    const endsWithSlash = STREAM_PROXY.endsWith('/');
+    if (endsWithSlash) {
+      return `${STREAM_PROXY}?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+    }
+    if (STREAM_PROXY.endsWith('hls') || STREAM_PROXY.endsWith('segment')) {
+      return `${STREAM_PROXY}?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+    }
+    return `${STREAM_PROXY}/?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
   }
-  const endsWithSlash = STREAM_PROXY.endsWith('/');
-  if (endsWithSlash) {
-    return `${STREAM_PROXY}?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+  if (!isNative) {
+    const baseProxy = (typeof window !== 'undefined' && window.location) ? window.location.origin : '';
+    return `${baseProxy}/api/stream/hls?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
   }
-  if (STREAM_PROXY.endsWith('hls') || STREAM_PROXY.endsWith('segment')) {
-    return `${STREAM_PROXY}?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
-  }
-  return `${STREAM_PROXY}/?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+  return targetUrl;
 }
 
 function formatIframeProxyUrl(targetUrl, referer) {
@@ -130,21 +137,39 @@ function formatIframeProxyUrl(targetUrl, referer) {
 }
 
 export function formatSubtitleProxyUrl(targetUrl, referer) {
-  if (!STREAM_PROXY) return targetUrl;
-  const isNative = typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.();
-  if (isNative && (STREAM_PROXY.includes('localhost') || STREAM_PROXY.includes('127.0.0.1'))) {
-    // On native: encode both URL + referer so AniPlayer's native fetch path can
-    // extract the correct Referer header. Without this, the raw VTT URL alone
-    // causes 403s because the subtitle CDN requires the embed origin as Referer.
-    return `subtitle-native://fetch?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+  if (!targetUrl || typeof targetUrl !== 'string') return '';
+  if (targetUrl.startsWith('data:') || targetUrl.startsWith('blob:') || targetUrl.startsWith('file:') || targetUrl.includes('_capacitor_file_')) {
+    return targetUrl;
   }
-  try {
-    const urlObj = new URL(STREAM_PROXY);
-    return `${urlObj.origin}/api/stream/subtitle?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
-  } catch {
-    return `/api/stream/subtitle?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+
+  // Always unwrap if already proxy-wrapped
+  if (targetUrl.includes('url=')) {
+    try {
+      const match = targetUrl.match(/[?&]url=([^&]+)/);
+      if (match && match[1]) {
+        targetUrl = decodeURIComponent(match[1]);
+      }
+    } catch (_) { }
   }
+
+  const isNative = typeof window !== 'undefined' && (window.Capacitor?.isNativePlatform?.() || window.Capacitor?.getPlatform?.() === 'android');
+  if (isNative) {
+    return targetUrl;
+  }
+
+  const encUrl = encodeURIComponent(targetUrl);
+  const encRef = encodeURIComponent(referer || '');
+
+  if (STREAM_PROXY && !STREAM_PROXY.includes('localhost') && !STREAM_PROXY.includes('127.0.0.1')) {
+    try {
+      const urlObj = new URL(STREAM_PROXY);
+      return `${urlObj.origin}/api/stream/subtitle?url=${encUrl}&referer=${encRef}`;
+    } catch { }
+  }
+
+  return targetUrl;
 }
+
 
 
 const wavesSearchCache = new Map();
@@ -207,11 +232,16 @@ if (typeof localStorage !== 'undefined') {
         localStorage.removeItem(k);
       }
     }
-  } catch {}
+  } catch { }
 }
 
-function lsSearchKey(scraper, title) {
-  return `anisearch_v2_${scraper}_${title.toLowerCase().replace(/\s+/g, '_').slice(0, 60)}`;
+function lsSearchKey(scraper, title, animeId = null, targetMeta = null) {
+  const normT = String(title || '').toLowerCase().replace(/\s+/g, '_').slice(0, 50);
+  if (animeId) {
+    const fmt = targetMeta?.format ? `_${String(targetMeta.format).toLowerCase().replace(/[^a-z0-9]/g, '')}` : '';
+    return `anisearch_v3_${scraper}_${animeId}${fmt}_${normT}`;
+  }
+  return `anisearch_v2_${scraper}_${normT}`;
 }
 
 // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Helper Matching Functions ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
@@ -221,11 +251,11 @@ function lsSearchKey(scraper, title) {
 function extractSeason(t) {
   const s = t.toLowerCase();
   let m;
-  if ((m = s.match(/\bseason\s*(\d+)\b/)))    return parseInt(m[1]);
+  if ((m = s.match(/\bseason\s*(\d+)\b/))) return parseInt(m[1]);
   if ((m = s.match(/\b(\d+)(?:st|nd|rd|th)\s+season\b/))) return parseInt(m[1]);
-  if ((m = s.match(/\bpart\s*(\d+)\b/)))       return parseInt(m[1]);
-  if ((m = s.match(/\bs(\d+)\b/)))             return parseInt(m[1]);
-  
+  if ((m = s.match(/\bpart\s*(\d+)\b/))) return parseInt(m[1]);
+  if ((m = s.match(/\bs(\d+)\b/))) return parseInt(m[1]);
+
   if (/\biv\b/.test(s)) return 4;
   if (/\biii\b/.test(s)) return 3;
   if (/\bii\b/.test(s)) return 2;
@@ -288,7 +318,7 @@ function crossLangScore(resultTitle, queryTitle) {
 
   // Movie/TV consistency Ã¢â‚¬â€ don't cross-match movies with series
   const resultIsMovie = /\b(movie|film)\b/i.test(rn);
-  const queryIsMovie  = /\b(movie|film)\b/i.test(qn);
+  const queryIsMovie = /\b(movie|film)\b/i.test(qn);
   if (resultIsMovie !== queryIsMovie) return 0;
 
   // The first meaningful word must be shared Ã¢â‚¬â€ anchors the character/show name
@@ -442,15 +472,18 @@ function getLongestWord(title) {
 // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ Helper matching and validation ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
 
 function isCloudflareChallenge(text) {
+  if (!text || typeof text !== 'string') return false;
+  // If page is a full valid HTML document with article/player/content, it is not a block page
+  if (text.includes('data-player') || text.includes('serversel') || text.includes('bx-lst aa-tbs') || text.includes('jwplayer')) {
+    return false;
+  }
   const lower = text.toLowerCase();
-  const isCfBlock = lower.includes('cloudflare') && (
+  const isCfBlock = (
+    lower.includes('<title>just a moment...</title>') ||
+    lower.includes('cf-browser-verification') ||
     lower.includes('cf-challenge') ||
-    lower.includes('ray id:') ||
-    lower.includes('just a moment') ||
-    lower.includes('checking your browser') ||
-    lower.includes('attention required!') ||
-    lower.includes('cf-cookie-error') ||
-    lower.includes('challenge-platform')
+    (lower.includes('ray id:') && lower.includes('attention required!')) ||
+    (lower.includes('cloudflare') && (lower.includes('cf-turnstile') || lower.includes('cf-cookie-error') || lower.includes('checking your browser')))
   );
   const isDdosGuard = lower.includes('ddos-guard') && (
     lower.includes('ddos-guard.net') ||
@@ -500,31 +533,46 @@ async function doClientFetch(url, opts = {}) {
       const urlObj = new URL(url);
       const origin = urlObj.origin;
       const cachedCookies = nativeCookieJar.get(origin);
-      
+
       const reqHeaders = {
         'User-Agent': UA,
         ...(opts.referer ? { 'Referer': opts.referer } : {}),
         ...(opts.headers || {}),
       };
-      
+
       if (cachedCookies) {
         reqHeaders['Cookie'] = cachedCookies;
         console.log(`[CookieInject] Injected cookies for ${origin}:`, cachedCookies.slice(0, 45));
       }
 
-      const response = await CapacitorHttp.request({
-        url,
-        method: 'GET',
-        headers: reqHeaders,
-        connectTimeout: opts.timeout || 15000,
-        readTimeout: opts.timeout || 15000
-      });
-      
+      let currentUrl = url;
+      let response = null;
+      for (let redirectCount = 0; redirectCount < 4; redirectCount++) {
+        response = await CapacitorHttp.request({
+          url: currentUrl,
+          method: opts.method || 'GET',
+          headers: reqHeaders,
+          ...(opts.body !== undefined ? { data: opts.body } : {}),
+          connectTimeout: opts.timeout || 15000,
+          readTimeout: opts.timeout || 15000
+        });
+        if (response.status === 301 || response.status === 302 || response.status === 307 || response.status === 308) {
+          const loc = response.headers?.Location || response.headers?.location;
+          if (loc) {
+            try {
+              currentUrl = new URL(loc, currentUrl).toString();
+              continue;
+            } catch (_) { }
+          }
+        }
+        break;
+      }
+
       const text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
       if (response.status >= 300) {
         throw new Error(`HTTP ${response.status}`);
       }
-      
+
       if (isCloudflareChallenge(text)) {
         throw new Error('Cloudflare challenge detected');
       }
@@ -538,23 +586,24 @@ async function doClientFetch(url, opts = {}) {
     }
   }
 
-  // If running in local desktop browser dev environment, proxy through the local backend proxy to bypass CORS!
-  if (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+  // If running in browser/web environment (non-native), proxy through the backend proxy to bypass CORS!
+  if (typeof window !== 'undefined' && !isCapacitorApp) {
     try {
-      const proxyUrl = `/api/scrape?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(opts.referer || new URL(url).origin)}`;
-      console.log(`[LocalProxy] Scraping via backend proxy: ${url}`);
+      const baseProxy = PROXY ? PROXY.replace(/\/+$/, '') : '';
+      const proxyUrl = `${baseProxy}/api/scrape?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(opts.referer || new URL(url).origin)}`;
+      console.log(`[WebProxy] Scraping via backend proxy: ${url}`);
       const res = await fetch(proxyUrl, {
         signal: AbortSignal.timeout(opts.timeout || 60000),
         headers: opts.headers
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} from proxy`);
-      
+
       const pText = await res.text();
       if (isCloudflareChallenge(pText)) throw new Error('Cloudflare block from proxy');
       if (isDatabaseOutage(pText)) throw new Error('Upstream provider database outage (SQLSTATE / Connection refused)');
       return pText;
     } catch (e) {
-      console.warn(`[LocalProxy] Fetch failed for ${url} via proxy:`, e.message);
+      console.warn(`[WebProxy] Fetch failed for ${url} via proxy:`, e.message);
     }
   }
 
@@ -565,6 +614,8 @@ async function doClientFetch(url, opts = {}) {
     ...opts.headers
   };
   const res = await fetch(url, {
+    method: opts.method || 'GET',
+    ...(opts.body ? { body: opts.body } : {}),
     signal: AbortSignal.timeout(opts.timeout || 60000),
     headers
   });
@@ -610,7 +661,7 @@ export async function clientFetch(url, opts = {}) {
   return await fetchPromise;
 }
 
-async function awSearch(title, isMovie = false) {
+async function awSearch(title, isMovie = false, targetMeta = null) {
   // 1. Primary queries: exact title and clean title (MUST NOT strip season or part numbers!)
   const fullTitle = title.trim();
   const cleanTitle = cleanAnimeTitle(title);
@@ -635,16 +686,20 @@ async function awSearch(title, isMovie = false) {
       const parsed = JSON.parse(rawText);
       if (parsed.status === 404 || !parsed.result?.html) return [];
       const html = parsed.result.html;
-      const itemRe = /href="\/watch\/([\w%-]+-(\d+))"[\s\S]*?class="name d-title"[^>]*>([^<]+)<\/div>/g;
+      const itemRe = /href="\/watch\/([\w%-]+-(\d+))"[\s\S]*?class="name d-title"(?:\s+data-jp="([^"]*)")?[^>]*>([^<]+)<\/div>/g;
       let m;
       const localResults = [];
       while ((m = itemRe.exec(html)) !== null) {
-        localResults.push({ slug: m[1], animeId: m[2], animeTitle: m[3].trim() });
+        const slug = m[1];
+        const animeId = m[2];
+        const animeJp = m[3] ? m[3].trim() : '';
+        const animeTitle = (m[4] || m[3] || '').trim();
+        localResults.push({ slug, animeId, animeTitle, animeJp });
       }
       if (localResults.length === 0) {
         const slugRe = /href="\/watch\/([\w-]+-(\d+))"/g;
         while ((m = slugRe.exec(html)) !== null) {
-          localResults.push({ slug: m[1], animeId: m[2], animeTitle: m[1].replace(/-\d+$/, '').replace(/-/g, ' ') });
+          localResults.push({ slug: m[1], animeId: m[2], animeTitle: m[1].replace(/-\d+$/, '').replace(/-/g, ' '), animeJp: '' });
         }
       }
       return localResults;
@@ -655,13 +710,19 @@ async function awSearch(title, isMovie = false) {
 
   // Scoring function: evaluate candidates against target title
   function scoreCandidates(cands) {
-    let best = null, maxScore = -1;
+    let best = null, maxScore = 0;
     for (const r of cands) {
-      if (norm(r.animeTitle) === norm(title)) return { best: r, score: 1.0 };
+      if (norm(r.animeTitle) === norm(title) || (r.animeJp && norm(r.animeJp) === norm(title))) {
+        const exactScore = calculateMatchScore({ title: r.animeTitle, jp: r.animeJp, slug: r.slug }, title, isMovie, targetMeta);
+        if (exactScore > 0) return { best: r, score: 1.0 };
+      }
 
-      let score = calculateMatchScore({ title: r.animeTitle, slug: r.slug }, title, isMovie);
+      let score = calculateMatchScore({ title: r.animeTitle, jp: r.animeJp, slug: r.slug }, title, isMovie, targetMeta);
+      if (r.animeJp) {
+        score = Math.max(score, calculateMatchScore({ title: r.animeJp, slug: r.slug }, title, isMovie, targetMeta));
+      }
       const slugText = r.slug.replace(/-\d+$/, '').replace(/-/g, ' ');
-      score = Math.max(score, calculateMatchScore({ title: slugText, slug: r.slug }, title, isMovie));
+      score = Math.max(score, calculateMatchScore({ title: slugText, slug: r.slug }, title, isMovie, targetMeta));
       if (score > maxScore) { maxScore = score; best = r; }
     }
     return { best, score: maxScore };
@@ -691,14 +752,17 @@ async function awSearch(title, isMovie = false) {
   // AI Ambiguity Resolution (Gemini Nano on-device + Micro-Vector AI fallback)
   if (allResults.length > 1 && maxScore < 0.85) {
     try {
-      const candidates = allResults.map(r => ({ slug: r.slug, title: r.animeTitle }));
+      const candidates = allResults.map(r => ({ slug: r.slug, title: r.animeTitle, jp: r.animeJp }));
       const aiMatch = await resolveAmbiguityWithAI({ title, isMovie }, candidates);
-      if (aiMatch && aiMatch.slug) {
+      if (aiMatch && aiMatch.slug && aiMatch.confidence >= 0.80) {
         const found = allResults.find(r => r.slug === aiMatch.slug);
         if (found) {
-          best = found;
-          maxScore = Math.max(maxScore, 0.90);
-          console.log(`[AniWaves] AI Ambiguity Resolution HIT (${aiMatch.source}):`, best.slug);
+          const directScore = calculateMatchScore({ title: found.animeTitle, jp: found.animeJp, slug: found.slug }, title, isMovie, targetMeta);
+          if (directScore >= 0.70) {
+            best = found;
+            maxScore = Math.max(maxScore, directScore, aiMatch.confidence);
+            console.log(`[AniWaves] AI Ambiguity Resolution HIT (${aiMatch.source}):`, best.slug);
+          }
         }
       }
     } catch (aiErr) {
@@ -715,8 +779,8 @@ async function awSearch(title, isMovie = false) {
 }
 
 // Persistent cache for Waves server lists: animeId/episode -> { servers, expires }
-// TTL = 25 minutes — stored in localStorage so it survives app restarts (zero re-scrape on revisit)
-const WAVES_CACHE_TTL_MS = 25 * 60 * 1000;
+// TTL = 4 minutes — matches EchoVideo signed CDN token validity (expires in 2-5 min)
+const WAVES_CACHE_TTL_MS = 4 * 60 * 1000;
 
 function getWavesServersCache(animeId, episode) {
   try {
@@ -734,7 +798,7 @@ function setWavesServersCache(animeId, episode, data) {
   try {
     const key = `waves_servers_v21_${animeId}_${episode}`;
     localStorage.setItem(key, JSON.stringify({ data, expires: Date.now() + WAVES_CACHE_TTL_MS }));
-  } catch {}
+  } catch { }
 }
 
 function getWavesEmbedCache(linkId) {
@@ -756,7 +820,7 @@ function setWavesEmbedCache(linkId, url) {
   try {
     const key = `waves_embed_${linkId}`;
     localStorage.setItem(key, JSON.stringify({ url, expires: Date.now() + WAVES_CACHE_TTL_MS }));
-  } catch {}
+  } catch { }
 }
 
 // Fetch episode list for an anime and map episode number → internal episode ID
@@ -777,7 +841,7 @@ async function awGetEpisodeId(animeId, episodeNumber, slug) {
         return raw;
       }
     }
-  } catch {}
+  } catch { }
 
   const referer = slug ? `${AW}/watch/${slug}` : AW;
   const text = await clientFetch(`${AW}/ajax/anime/episode-list?id=${animeId}`, {
@@ -790,7 +854,7 @@ async function awGetEpisodeId(animeId, episodeNumber, slug) {
   const parsed = JSON.parse(text);
   if (!parsed.status || !parsed.result) throw new Error('No episode list');
 
-    const html = parsed.result;
+  const html = parsed.result;
   let foundId = null;
 
   // 1. Direct O(1) Boyer-Moore needle search for requested episode
@@ -808,7 +872,7 @@ async function awGetEpisodeId(animeId, episodeNumber, slug) {
     const epRe = /data-id="([^"]+)"[^>]*data-number="(\d+)"|data-number="(\d+)"[^>]*data-id="([^"]+)"/g;
     let m;
     while ((m = epRe.exec(html)) !== null) {
-      const id  = m[1] || m[4];
+      const id = m[1] || m[4];
       const num = parseInt(m[2] || m[3], 10);
       if (num === episodeNumber && id) {
         foundId = id;
@@ -820,7 +884,7 @@ async function awGetEpisodeId(animeId, episodeNumber, slug) {
   if (!foundId) throw new Error(`Episode ${episodeNumber} ID not found in list`);
   try {
     localStorage.setItem(cacheKey, JSON.stringify({ id: foundId, expires: Date.now() + WAVES_EPID_CACHE_TTL_MS }));
-  } catch {}
+  } catch { }
   return foundId;
 }
 
@@ -830,19 +894,46 @@ async function awGetServers(animeId, episode, slug) {
   // AniWaves natively takes the episode number in the eps parameter
   const epsParam = episode;
 
-  const url = `${AW}/ajax/server/list?servers=${animeId}&eps=${epsParam}`;
-  const text = await clientFetch(url, {
-    headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, */*', 'Referer': referer },
-    timeout: 6000,
-  });
-  const parsed = JSON.parse(text);
-  if (parsed.status !== 200 || !parsed.result) {
-    throw new Error(`No servers for ep ${episode}`);
+  // Try both endpoint patterns — aniwaves.tv has changed endpoints multiple times
+  const urlVariants = [
+    `${AW}/ajax/server/list?servers=${animeId}&eps=${epsParam}`,
+    `${AW}/ajax/episode/servers?episodeId=${epsParam}&animeId=${animeId}`,
+    `${AW}/ajax/episode/list/${animeId}?ep=${epsParam}`,
+  ];
+
+  let parsed = null;
+  let lastErr = null;
+
+  for (const url of urlVariants) {
+    try {
+      const text = await clientFetch(url, {
+        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, */*', 'Referer': referer },
+        timeout: 6000,
+      });
+      if (!text || text.trim()[0] === '<') continue;
+      const p = JSON.parse(text);
+      // Accept 200 or truthy status with a result
+      if ((p.status === 200 || p.status === true || p.ok) && p.result) {
+        parsed = p;
+        break;
+      }
+      // Some endpoints return result without status
+      if (!p.status && p.result) {
+        parsed = p;
+        break;
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  if (!parsed?.result) {
+    throw new Error(`No servers for ep ${episode}${lastErr ? ': ' + lastErr.message : ''}`);
   }
 
   const html = parsed.result;
   const servers = [];
-  
+
   // Robust parsing: split by the start of each type block to avoid fragile regex div nesting issues
   const sections = html.split(/<div\s+class="type"/i);
   for (const section of sections) {
@@ -855,6 +946,15 @@ async function awGetServers(animeId, episode, slug) {
     while ((liMatch = liRe.exec(section)) !== null) {
       const name = liMatch[2].replace(/<[^>]+>/g, '').trim();
       servers.push({ type, linkId: liMatch[1], serverName: name });
+    }
+  }
+
+  // Also try alternative HTML structure where servers are in data-id attributes
+  if (servers.length === 0) {
+    const altRe = /data-id="([^"]+)"[^>]*data-type="(sub|dub)"[^>]*>([^<]+)</gi;
+    let altMatch;
+    while ((altMatch = altRe.exec(html)) !== null) {
+      servers.push({ type: altMatch[2].toLowerCase(), linkId: altMatch[1], serverName: altMatch[3].trim() });
     }
   }
 
@@ -882,287 +982,436 @@ async function awGetEmbedUrl(linkId, watchPageSlug) {
 
 /**
  * Direct HLS extractor for AniWaves EchoVideo embeds (play.echovideo.ru / embed-1/...)
- * EchoVideo provides an instant /getSources API that returns the raw .m3u8 CDN stream URL.
+ * EchoVideo provides a /getSources API that returns the raw .m3u8 CDN stream URL.
+ *
+ * Root cause of Waves server failure: EchoVideo changed their API endpoint path and
+ * now requires the token from the embed page. We try multiple endpoint variants and
+ * fall back to parsing the embed page HTML for inline sources.
  */
 export async function extractWavesDirectStream(embedUrl) {
   if (!embedUrl) return null;
   try {
-    const match = embedUrl.match(/\/embed-\d+\/([^\/\?#]+)/);
-    if (match && match[1]) {
-      const id = match[1];
-      const urlObj = new URL(embedUrl);
-      const basePath = urlObj.pathname.replace(/\/([^\/\?#]+)$/, '');
-      const apiUrl = `${urlObj.origin}${basePath}/getSources?id=${encodeURIComponent(id)}`;
+    const urlObj = new URL(embedUrl);
+    const pathParts = urlObj.pathname.split('/').filter(Boolean);
 
-      console.log(`[AniWaves] Extracting direct stream from EchoVideo: ${apiUrl}`);
-      const resText = await clientFetch(apiUrl, {
-        headers: {
-          'Referer': embedUrl,
-          'X-Requested-With': 'XMLHttpRequest',
-          'Accept': 'application/json, */*'
-        },
-        timeout: 4500
-      });
+    // Extract ID from various embed URL patterns:
+    // /embed-1/<id>, /embed/<id>, /e/<id>, /<id>
+    const embedMatch = embedUrl.match(/\/(?:embed-?\d*|e)\/([a-zA-Z0-9_-]+)/);
+    const id = embedMatch?.[1] || pathParts[pathParts.length - 1];
 
-      const data = typeof resText === 'string' ? JSON.parse(resText) : resText;
+    if (!id) return null;
+
+    // Build base path for getSources (remove last path segment = the ID)
+    const basePath = urlObj.pathname.replace(/\/[^\/]+$/, '');
+
+    // Try multiple known API endpoint patterns used by EchoVideo/vhscdn/roburnt
+    const apiVariants = [
+      `${urlObj.origin}${basePath}/getSources?id=${encodeURIComponent(id)}`,
+      `${urlObj.origin}/getSources?id=${encodeURIComponent(id)}`,
+      `${urlObj.origin}${basePath}/source?id=${encodeURIComponent(id)}`,
+      `${urlObj.origin}/source?id=${encodeURIComponent(id)}`,
+      `${urlObj.origin}/api/sources/${encodeURIComponent(id)}`,
+    ];
+
+    // Also try with query params from embed URL (some instances pass token in URL)
+    const urlToken = urlObj.searchParams.get('token') || urlObj.searchParams.get('t') || urlObj.searchParams.get('key');
+    if (urlToken) {
+      apiVariants.unshift(
+        `${urlObj.origin}${basePath}/getSources?id=${encodeURIComponent(id)}&token=${encodeURIComponent(urlToken)}`
+      );
+    }
+
+    const parseSourcesResponse = (data) => {
       let streamUrl = null;
       let isHlsStream = false;
+      const extractedQualities = [];
 
       if (typeof data?.sources === 'string') {
         streamUrl = data.sources;
         isHlsStream = streamUrl.includes('.m3u8');
       } else if (Array.isArray(data?.sources) && data.sources.length > 0) {
+        for (const src of data.sources) {
+          const u = typeof src === 'string' ? src : (src?.file || src?.src || src?.url || src?.hls);
+          const label = src?.label || src?.quality || '';
+          if (u) {
+            extractedQualities.push({ id: extractedQualities.length, label: String(label || `Q${extractedQualities.length + 1}`), name: String(label), url: u });
+          }
+        }
+        // Pick highest quality: prefer 1080p > 720p > 480p > first
+        const pref = ['1080p', '1080', '720p', '720', '480p', '480'];
+        const best = extractedQualities.find(q => pref.some(p => String(q.label).includes(p))) || extractedQualities[0];
         const first = data.sources[0];
-        streamUrl = typeof first === 'string' ? first : (first?.file || first?.url);
+        streamUrl = best?.url || (typeof first === 'string' ? first : (first?.file || first?.src || first?.url));
         isHlsStream = streamUrl ? streamUrl.includes('.m3u8') : false;
       } else if (data?.sources && typeof data.sources === 'object') {
-        // Quality map: HD > HQ > 1080p > 720p > SD
-        const qualityList = data.sources.HD || data.sources.HQ || data.sources['1080p'] || data.sources['720p'] || data.sources.SD || Object.values(data.sources)[0];
-        if (Array.isArray(qualityList) && qualityList.length > 0) {
-          streamUrl = qualityList[0];
-        } else if (typeof qualityList === 'string') {
-          streamUrl = qualityList;
+        const qualityKeys = ['1080p', '1080', 'HD', 'HQ', '720p', '720', '480p', '480', 'SD', '360p'];
+        for (const k of Object.keys(data.sources)) {
+          const val = data.sources[k];
+          const qUrl = Array.isArray(val) ? val[0] : (typeof val === 'string' ? val : (val?.file || val?.url));
+          if (qUrl) extractedQualities.push({ id: extractedQualities.length, label: k.toUpperCase(), name: k.toUpperCase(), url: qUrl });
         }
+        const bestKey = qualityKeys.find(k => data.sources[k]) || Object.keys(data.sources)[0];
+        const bestVal = data.sources[bestKey];
+        if (bestVal) streamUrl = Array.isArray(bestVal) ? bestVal[0] : (typeof bestVal === 'string' ? bestVal : (bestVal?.file || bestVal?.url));
         isHlsStream = streamUrl ? streamUrl.includes('.m3u8') : false;
       }
+      // Also check top-level 'link', 'url', 'hls', 'file', 'stream'
+      if (!streamUrl) {
+        for (const k of ['link', 'url', 'hls', 'file', 'stream', 'src', 'videoUrl', 'video_url', 'm3u8']) {
+          if (data?.[k] && typeof data[k] === 'string') { streamUrl = data[k]; break; }
+        }
+        if (streamUrl) isHlsStream = streamUrl.includes('.m3u8');
+      }
 
-      if (streamUrl) {
-        console.log(`[AniWaves] Successfully extracted direct WavesHD stream: ${streamUrl.slice(0, 60)}... (isHLS: ${isHlsStream})`);
-        return {
-          videoUrl: streamUrl,
-          isHLS: isHlsStream
-        };
+      const extractedSubs = (Array.isArray(data?.tracks) ? data.tracks : (Array.isArray(data?.subtitles) ? data.subtitles : []))
+        .filter((t) => {
+          const fileLow = String(t.file || t.src || t.url || '').toLowerCase();
+          const lblLow = String(t.label || '').toLowerCase();
+          if (fileLow.includes('thumbnails') || lblLow.includes('thumbnail') || lblLow.includes('sprite') || String(t.kind || '').toLowerCase() === 'thumbnails') {
+            return false;
+          }
+          return t.kind === 'captions' || t.kind === 'subtitles' || Boolean(t.label);
+        })
+        .map((t, idx) => ({
+          id: idx,
+          label: t.label || 'English',
+          file: t.file || t.src || t.url || '',
+          default: idx === 0
+        }));
+
+      return { streamUrl, isHlsStream, extractedQualities, extractedSubs };
+    };
+
+    // Try each API variant — exact basePath first (<400ms direct response)
+    for (const apiUrl of apiVariants) {
+      try {
+        console.log(`[AniWaves] Trying getSources API: ${apiUrl}`);
+        const resText = await clientFetch(apiUrl, {
+          headers: {
+            'Referer': embedUrl,
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept': 'application/json, */*'
+          },
+          timeout: 3500
+        });
+
+        if (!resText || resText.trim()[0] === '<') continue; // Got HTML error page, skip
+
+        const data = typeof resText === 'string' ? JSON.parse(resText) : resText;
+        const { streamUrl, isHlsStream, extractedQualities, extractedSubs } = parseSourcesResponse(data);
+
+        if (streamUrl) {
+          console.log(`[AniWaves] ✅ getSources hit at ${apiUrl.slice(0, 70)}: ${streamUrl.slice(0, 60)}... (isHLS: ${isHlsStream})`);
+          return { videoUrl: streamUrl, isHLS: isHlsStream, referer: 'https://play.vhscdn.to/', qualities: extractedQualities, subtitles: extractedSubs };
+        }
+      } catch (_) {
+        // Try next variant
       }
     }
+
+    // FALLBACK: Fetch the embed page and extract m3u8/sources from inline JavaScript
+    console.log(`[AniWaves] getSources API failed, parsing embed page HTML for ${embedUrl.slice(0, 60)}...`);
+    try {
+      const embedHtml = await clientFetch(embedUrl, {
+        headers: { 'Referer': `${AW}/`, 'Accept': 'text/html,*/*' },
+        timeout: 5000
+      });
+      if (embedHtml) {
+        // Look for m3u8 URLs embedded in page source
+        const m3u8Match = embedHtml.match(/["'`](https?:\/\/[^"'`\s]+\.m3u8[^"'`\s]*)/);
+        if (m3u8Match) {
+          const streamUrl = m3u8Match[1];
+          console.log(`[AniWaves] ✅ Found m3u8 in embed HTML: ${streamUrl.slice(0, 60)}...`);
+          return { videoUrl: streamUrl, isHLS: true, qualities: [], subtitles: [] };
+        }
+
+        // Look for getSources token in page source (some embeds put token in page JS)
+        const tokenMatch = embedHtml.match(/(?:token|key|t)\s*[:=]\s*["'`]([a-zA-Z0-9_\-]{20,})/);
+        if (tokenMatch) {
+          const pageToken = tokenMatch[1];
+          const tokenApiUrl = `${urlObj.origin}${basePath}/getSources?id=${encodeURIComponent(id)}&token=${encodeURIComponent(pageToken)}`;
+          try {
+            const tokenRes = await clientFetch(tokenApiUrl, {
+              headers: { 'Referer': embedUrl, 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, */*' },
+              timeout: 3500
+            });
+            if (tokenRes && tokenRes.trim()[0] !== '<') {
+              const data = JSON.parse(tokenRes);
+              const { streamUrl, isHlsStream, extractedQualities, extractedSubs } = parseSourcesResponse(data);
+              if (streamUrl) {
+                console.log(`[AniWaves] ✅ getSources+token hit: ${streamUrl.slice(0, 60)}...`);
+                return { videoUrl: streamUrl, isHLS: isHlsStream, qualities: extractedQualities, subtitles: extractedSubs };
+              }
+            }
+          } catch (_) { }
+        }
+
+        // Last resort: unpack obfuscated JS from the page
+        const unpacked = unpackUniversalJS(embedHtml);
+        if (unpacked && (unpacked.includes('.m3u8') || unpacked.includes('http'))) {
+          const urlMatch = unpacked.match(/["'`](https?:\/\/[^"'`\s]+\.m3u8[^"'`\s]*)/);
+          if (urlMatch) {
+            console.log(`[AniWaves] ✅ Found m3u8 in unpacked JS: ${urlMatch[1].slice(0, 60)}...`);
+            return { videoUrl: urlMatch[1], isHLS: true, qualities: [], subtitles: [] };
+          }
+        }
+      }
+    } catch (htmlErr) {
+      console.warn(`[AniWaves] Embed page parse failed:`, htmlErr.message);
+    }
   } catch (err) {
-    console.warn(`[AniWaves] Failed to extract direct stream from ${embedUrl}:`, err.message);
+    console.warn(`[AniWaves] extractWavesDirectStream failed for ${embedUrl?.slice(0, 60)}:`, err.message);
   }
   return null;
 }
 
-export async function scrapeAniWaves(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english') {
-  const missKey = String(animeId || title).toLowerCase();
-  if (wavesMissCache.has(missKey)) {
-    const exp = wavesMissCache.get(missKey);
-    if (Date.now() < exp) {
-      throw new Error(`[AniWaves] Cached negative hit for "${title}" — skipping (0ms)`);
+// ─── MegaVid Scraper (Server 1 Primary) ───
+const megavidCache = new Map();
+const MEGAVID_CACHE_TTL_MS = 15 * 60 * 1000; // 15 mins
+
+export function deobfuscateZokoBlob(b64) {
+  try {
+    let binaryStr = '';
+    if (typeof atob === 'function') {
+      binaryStr = atob(b64);
+    } else if (typeof Buffer !== 'undefined') {
+      binaryStr = Buffer.from(b64, 'base64').toString('binary');
+    }
+    const key = 'otaku-embed-v1';
+    let out = '';
+    for (let i = 0; i < binaryStr.length; i++) {
+      out += String.fromCharCode(binaryStr.charCodeAt(i) ^ key.charCodeAt(i % key.length));
+    }
+    return out;
+  } catch (e) {
+    return '';
+  }
+}
+
+export async function scrapeMegaVid(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english', idMal = null, isFallback = false, targetMeta = null, targetShowMapping = null) {
+  if (typeof title === 'object' && title !== null) {
+    const obj = title;
+    title = obj.title?.english || obj.title?.romaji || obj.title?.native || obj.name || '';
+    if (!animeId) animeId = obj.id;
+    if (!idMal) idMal = obj.idMal;
+  }
+
+  const epNum = Number(episode) || 1;
+
+  // Retrieve cached MAL ID if available
+  if (!idMal && animeId) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const stored = localStorage.getItem(`mal_id_${animeId}`);
+        if (stored) idMal = parseInt(stored, 10);
+      }
+    } catch (_) {}
+  }
+
+  // Fast AniList GraphQL ID resolution if MAL ID was not provided
+  if (!idMal && animeId) {
+    try {
+      const q = 'query ($id: Int) { Media(id: $id) { idMal } }';
+      const alResp = await clientFetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query: q, variables: { id: Number(animeId) } }),
+        timeout: 4000
+      });
+      const alJson = typeof alResp === 'string' ? JSON.parse(alResp) : alResp;
+      if (alJson?.data?.Media?.idMal) {
+        idMal = alJson.data.Media.idMal;
+        try { localStorage.setItem(`mal_id_${animeId}`, String(idMal)); } catch (_) {}
+      }
+    } catch (e) {
+      console.warn('[MegaVid] AniList idMal lookup error:', e.message);
     }
   }
 
-  let searchResult = wavesSearchCache.get(title);
+  if (!idMal) {
+    throw new Error(`[MegaVid] No MAL ID found for anime "${title}"`);
+  }
 
-  // ── Step 0: Cloudflare Edge Server Mapping (<15ms, zero search) ──
-  if (!searchResult && animeId) {
-    const serverMapping = await getSlugMapping(animeId);
-    if (serverMapping?.waves && (serverMapping.status === 'verified' || serverMapping.status === 'partial')) {
-      const idMatch = serverMapping.waves.match(/-(\d+)$/);
-      if (idMatch) {
-        const candSeason = extractSeasonNumber(serverMapping.waves);
-        const qSeason = extractSeasonNumber(title);
-        const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-        const score = Math.max(...allKnown.map(qt => calculateMatchScore({ title: serverMapping.waves.replace(/-/g, ' '), slug: serverMapping.waves }, qt, isMovie)));
-        if (candSeason === qSeason && score >= 0.75) {
-          console.log(`[AniWaves] 🌐 Server slug HIT for ${animeId}: "${serverMapping.waves}" (id: ${idMatch[1]})`);
-          searchResult = { slug: serverMapping.waves, animeId: idMatch[1], animeTitle: title };
-        } else {
-          console.warn(`[AniWaves] 🌐 Server slug REJECTED for ${animeId}: "${serverMapping.waves}" (score: ${score.toFixed(2)}, season: ${candSeason} vs ${qSeason})`);
+  const cacheKey = `mv_${idMal}_${epNum}`;
+  const cached = megavidCache.get(cacheKey);
+  if (cached && (Date.now() - cached.ts < MEGAVID_CACHE_TTL_MS)) {
+    console.log(`[MegaVid] Cache HIT for MAL ID ${idMal} ep ${epNum}`);
+    return cached.data;
+  }
+
+  console.log(`[MegaVid] Fetching streams for MAL ID ${idMal} ep ${epNum}...`);
+
+  const fetchTrack = async (type) => {
+    // ⚡ Fast Primary: Vidstreaming / ZokoAnime clean direct HLS stream (Zero AniKoto watermark)
+    try {
+      const zokoUrl = `https://zokoanime.video/stream/mal/${idMal}/${epNum}/${type}`;
+      const zokoResp = await clientFetch(zokoUrl, {
+        headers: {
+          'Accept': 'text/html,application/xhtml+xml,application/xml',
+          'User-Agent': UA
+        },
+        referer: 'https://hianime.fm/',
+        timeout: 4500
+      });
+      const pMatch = typeof zokoResp === 'string' && zokoResp.match(/window\.__P\s*=\s*"([^"]*)"/);
+      if (pMatch) {
+        const jsonStr = deobfuscateZokoBlob(pMatch[1]);
+        if (jsonStr) {
+          const zokoData = JSON.parse(jsonStr);
+          if (zokoData?.src) {
+            const rawSubs = Array.isArray(zokoData.subtitles) ? zokoData.subtitles : [];
+            const subs = rawSubs.map((t, idx) => ({
+              id: idx,
+              label: t.label || t.lang || 'English',
+              file: t.src,
+              referer: 'https://zokoanime.video/',
+              default: Boolean(t.default)
+            }));
+            const sName = type === 'dub' ? 'Server 1 (DUB)' : 'Server 1 (Fastest)';
+            console.log(`[Vidstreaming] Successfully resolved clean ${type} stream for MAL ${idMal} ep ${epNum}`);
+            return {
+              name: sName,
+              displayName: sName,
+              originalName: 'Vidstreaming',
+              videoUrl: zokoData.src,
+              embedUrl: zokoUrl,
+              type,
+              referer: 'https://zokoanime.video/',
+              isHLS: true,
+              qualities: [],
+              subtitles: subs,
+              chapters: [],
+              introInterval: null,
+              outroInterval: null,
+              family: 'waves',
+              rank: 1,
+              provider: 'Vidstreaming',
+              _fromScraper: 'Vidstreaming',
+              mirrors: [
+                {
+                  name: type === 'dub' ? 'MegaVid (DUB)' : 'MegaVid',
+                  originalName: 'MegaVid',
+                  embedUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
+                  videoUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
+                  referer: 'https://megavid.buzz/',
+                  type,
+                  family: 'waves',
+                  isHLS: false,
+                },
+              ],
+            };
+          }
         }
       }
+    } catch (zErr) {
+      console.warn(`[Vidstreaming] Direct Zoko resolution failed for ${type} ep ${epNum}:`, zErr.message);
     }
-  }
-  
-  // Try industry-standard ID-based cross-referencing first
-  if (!searchResult) {
-    const mappedSlug = getMappedSlug(animeId, 'waves');
-    if (mappedSlug) {
-      const idMatch = mappedSlug.match(/-(\d+)$/);
-      if (idMatch) {
-        searchResult = { slug: mappedSlug, animeId: idMatch[1], animeTitle: title };
-        console.log(`[AniWaves] ID Cross-Ref HIT for AniList ID ${animeId} ➔ "${mappedSlug}" (id: ${idMatch[1]})`);
-      }
-    }
-  }
-  
-  if (!searchResult) {
-    // Check localStorage before hitting the network
-    const lsCached = lsGet(lsSearchKey('waves', title));
-    if (lsCached) {
-      console.log(`[AniWaves] localStorage cache HIT for "${title}" — instant`);
-      searchResult = lsCached;
-      wavesSearchCache.set(title, searchResult);
-    } else {
-      // Parallel race: all title variants fire simultaneously — first match wins.
-      const titlesToTry = allTitles?.length ? allTitles : [title];
+
+    // ⚡ Secondary Fallback: MegaVid API (provider=2 s-90.megavid.se is fast ~800ms, then provider=1)
+    for (const mvProvider of [2, 1]) {
       try {
-        searchResult = await Promise.any(
-          titlesToTry.map(t =>
-            awSearch(t, isMovie).then(r => {
-              wavesSearchCache.set(title, r);
-              lsSet(lsSearchKey('waves', title), r);
-              return r;
-            })
-          )
-        );
-      } catch {
-        wavesMissCache.set(missKey, Date.now() + MISS_TTL);
-        throw new Error(`Anime "${title}" not found on AniWaves (tried ${titlesToTry.length} title variants)`);
+        const url = `https://megavid.buzz/mal/${idMal}/${epNum}/${type}/source?provider=${mvProvider}`;
+        const resp = await clientFetch(url, {
+          headers: {
+            'Accept': 'application/json',
+            'User-Agent': UA
+          },
+          referer: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
+          timeout: mvProvider === 2 ? 4500 : 5500
+        });
+
+        const data = typeof resp === 'string' ? JSON.parse(resp) : resp;
+        if (!data || data.status !== 'ok' || !data.source) {
+          continue;
+        }
+
+        const rawTracks = Array.isArray(data.tracks) ? data.tracks : [];
+        const subs = rawTracks
+          .filter((t) => {
+            const fileLow = String(t.file || '').toLowerCase();
+            const lblLow = String(t.label || '').toLowerCase();
+            const kindLow = String(t.kind || '').toLowerCase();
+            if (kindLow === 'thumbnails' || fileLow.includes('thumbnails') || lblLow.includes('thumbnail') || lblLow.includes('sprite')) {
+              return false;
+            }
+            return t.kind === 'captions' || t.kind === 'subtitles' || (t.file && t.file.includes('.vtt'));
+          })
+          .map((t, idx) => {
+            const lbl = (t.label || 'English').trim();
+            const isCleanEng = lbl.toLowerCase() === 'english';
+            const isForced = /forced/i.test(lbl);
+            return {
+              id: idx,
+              label: lbl,
+              file: t.file,
+              referer: 'https://megavid.buzz/',
+              default: isCleanEng ? true : (isForced ? false : !!t.default)
+            };
+          });
+
+        let introInterval = null;
+        let outroInterval = null;
+        for (const ch of (data.chapters || [])) {
+          if (ch.title?.toLowerCase().includes('intro')) {
+            introInterval = { start: ch.start, end: ch.end };
+          } else if (ch.title?.toLowerCase().includes('outro')) {
+            outroInterval = { start: ch.start, end: ch.end };
+          }
+        }
+
+        const sName = type === 'dub' ? 'Server 1 (DUB)' : 'Server 1 (Fastest)';
+        return {
+          name: sName,
+          displayName: sName,
+          originalName: 'MegaVid',
+          videoUrl: data.source,
+          embedUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
+          type,
+          referer: 'https://megavid.buzz/',
+          isHLS: true,
+          qualities: [],
+          subtitles: subs,
+          chapters: data.chapters || [],
+          introInterval,
+          outroInterval,
+          family: 'waves',
+          rank: 1,
+          provider: 'MegaVid',
+          _fromScraper: 'MegaVid'
+        };
+      } catch (err) {
+        console.warn(`[MegaVid p=${mvProvider}] Failed to fetch ${type} stream for ep ${epNum}:`, err.message);
       }
     }
-  }
-  const { slug, animeId: wavesId, animeTitle } = searchResult;
+    return null;
+  };
 
-  // Check session cache — skip all API calls if same episode was already fetched
-  const cached = getWavesServersCache(wavesId, episode);
-  if (cached) return { servers: cached, animeTitle, slug };
-
-  const rawServers = await awGetServers(wavesId, episode, slug);
-  const servers = [];
-
-  // Parallelize sub and dub server resolution with direct HLS extraction
-  const [subRes, dubRes] = await Promise.all([
-    (async () => {
-      const subServers = rawServers.filter(s => s.type === 'sub').slice(0, 3);
-      for (const s of subServers) {
-        try {
-          const embedUrl = await awGetEmbedUrl(s.linkId, slug);
-          if (!embedUrl) continue;
-
-          // ⚡ Skip known dead 404 MegaPlay links from AniWaves
-          if (embedUrl.includes('megaplay.buzz/stream/mal/')) {
-            const probe = await clientFetch(embedUrl, { referer: `${AW}/watch/${slug}`, timeout: 2000 }).catch(() => null);
-            if (!probe || probe.includes('Oops! Something went wrong') || probe.includes('Error Code: <span>404</span>')) {
-              console.warn(`[AniWaves] Sub server ${s.serverName} embed returned 404 — skipping to next server`);
-              continue;
-            }
-          }
-
-          let directHls = false;
-          let finalVideoUrl = formatIframeProxyUrl(embedUrl, `${AW}/watch/${slug}`);
-
-          // 1. Direct HLS extraction from EchoVideo (instant line-speed playback)
-          try {
-            const stream = await extractWavesDirectStream(embedUrl);
-            if (stream?.videoUrl) {
-              finalVideoUrl = stream.videoUrl;
-              directHls = Boolean(stream.isHLS ?? stream.videoUrl.includes('.m3u8'));
-            }
-          } catch (_) {}
-
-          // 2. VidPlay direct decryption
-          if (!directHls && isVidPlayEmbed(embedUrl)) {
-            try {
-              const vidRes = await resolveVidPlayStream(embedUrl, `${AW}/watch/${slug}`);
-              if (vidRes?.videoUrl) {
-                finalVideoUrl = vidRes.videoUrl;
-                directHls = vidRes.isHLS !== false;
-              }
-            } catch (_) {}
-          }
-
-          // 3. Fallback: Packed JS unpacking (skip on megaplay)
-          if (!directHls && !embedUrl.includes('megaplay')) {
-            try {
-              const embedHtml = await clientFetch(embedUrl, { referer: `${AW}/watch/${slug}`, timeout: 3500 });
-              const unpacked = unpackUniversalJS(embedHtml);
-              if (unpacked) {
-                finalVideoUrl = unpacked;
-                directHls = true;
-                console.log(`[AniWaves] Direct HLS unpacked for WavesHD: ${finalVideoUrl.slice(0, 60)}...`);
-              }
-            } catch (_) {}
-          }
-
-          return {
-            name: 'WavesHD',
-            videoUrl: finalVideoUrl,
-            type: 'sub',
-            embedUrl,
-            serverName: s.serverName,
-            referer: directHls ? embedUrl : `${AW}/watch/${slug}`,
-            isHLS: directHls
-          };
-        } catch (e) {
-          console.warn(`[AniWaves] Sub server ${s.serverName} resolution failed:`, e.message);
-        }
-      }
-      return null;
-    })(),
-    (async () => {
-      const dubServers = rawServers.filter(s => s.type === 'dub').slice(0, 3);
-      for (const s of dubServers) {
-        try {
-          const embedUrl = await awGetEmbedUrl(s.linkId, slug);
-          if (!embedUrl) continue;
-
-          // ⚡ Skip known dead 404 MegaPlay links from AniWaves
-          if (embedUrl.includes('megaplay.buzz/stream/mal/')) {
-            const probe = await clientFetch(embedUrl, { referer: `${AW}/watch/${slug}`, timeout: 2000 }).catch(() => null);
-            if (!probe || probe.includes('Oops! Something went wrong') || probe.includes('Error Code: <span>404</span>')) {
-              console.warn(`[AniWaves] Dub server ${s.serverName} embed returned 404 — skipping to next server`);
-              continue;
-            }
-          }
-
-          let directHls = false;
-          let finalVideoUrl = formatIframeProxyUrl(embedUrl, `${AW}/watch/${slug}`);
-
-          // 1. Direct HLS extraction from EchoVideo (instant line-speed playback)
-          try {
-            const stream = await extractWavesDirectStream(embedUrl);
-            if (stream?.videoUrl) {
-              finalVideoUrl = stream.videoUrl;
-              directHls = Boolean(stream.isHLS ?? stream.videoUrl.includes('.m3u8'));
-            }
-          } catch (_) {}
-
-          // 2. VidPlay direct decryption
-          if (!directHls && isVidPlayEmbed(embedUrl)) {
-            try {
-              const vidRes = await resolveVidPlayStream(embedUrl, `${AW}/watch/${slug}`);
-              if (vidRes?.videoUrl) {
-                finalVideoUrl = vidRes.videoUrl;
-                directHls = vidRes.isHLS !== false;
-              }
-            } catch (_) {}
-          }
-
-          // 3. Fallback: Packed JS unpacking (skip on megaplay)
-          if (!directHls && !embedUrl.includes('megaplay')) {
-            try {
-              const embedHtml = await clientFetch(embedUrl, { referer: `${AW}/watch/${slug}`, timeout: 3500 });
-              const unpacked = unpackUniversalJS(embedHtml);
-              if (unpacked) {
-                finalVideoUrl = unpacked;
-                directHls = true;
-                console.log(`[AniWaves] Direct HLS unpacked for WavesHD (DUB): ${finalVideoUrl.slice(0, 60)}...`);
-              }
-            } catch (_) {}
-          }
-
-          return {
-            name: 'WavesHD (DUB)',
-            videoUrl: finalVideoUrl,
-            type: 'dub',
-            embedUrl,
-            serverName: s.serverName,
-            referer: directHls ? embedUrl : `${AW}/watch/${slug}`,
-            isHLS: directHls
-          };
-        } catch (e) {
-          console.warn(`[AniWaves] Dub server ${s.serverName} resolution failed:`, e.message);
-        }
-      }
-      return null;
-    })()
+  const [subRes, dubRes] = await Promise.allSettled([
+    fetchTrack('sub'),
+    fetchTrack('dub')
   ]);
 
-  if (subRes) servers.push(subRes);
-  if (dubRes) servers.push(dubRes);
+  const servers = [];
+  if (subRes.status === 'fulfilled' && subRes.value) servers.push(subRes.value);
+  if (dubRes.status === 'fulfilled' && dubRes.value) servers.push(dubRes.value);
 
-  // Cache the resolved server list for this episode (avoids re-fetching on revisit)
-  if (servers.length > 0) setWavesServersCache(wavesId, episode, servers);
+  if (servers.length === 0) {
+    throw new Error(`[MegaVid] No active streams found for MAL ${idMal} ep ${epNum}`);
+  }
 
-  return { servers, animeTitle, slug };
+  const result = {
+    animeTitle: title,
+    slug: `megavid-${idMal}`,
+    servers
+  };
+
+  megavidCache.set(cacheKey, { data: result, ts: Date.now() });
+  return result;
+}
+
+// AniWaves is completely disabled — Server 1 (Primary) is now powered by MegaVid
+export async function scrapeAniWaves(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english', idMal = null, isFallback = false, targetMeta = null, targetShowMapping = null) {
+  return scrapeMegaVid(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, targetShowMapping);
 }
 
 // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ AniNeko Scraper ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚ÂÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬
@@ -1192,7 +1441,7 @@ function setNekoEpisodeCache(slug, episode, servers) {
   try {
     const key = `neko_ep_v21_${slug}_${episode}`;
     localStorage.setItem(key, JSON.stringify({ data: servers, expires: Date.now() + NEKO_CACHE_TTL_MS }));
-  } catch {}
+  } catch { }
 }
 
 const nekoMissCache = new Map();
@@ -1200,7 +1449,7 @@ const kotoMissCache = new Map();
 const wavesMissCache = new Map();
 const MISS_TTL = 15 * 60 * 1000;
 
-export async function scrapeAniNeko(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english', idMal = null, isFallback = false) {
+export async function scrapeAniNeko(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english', idMal = null, isFallback = false, targetMeta = null, targetShowMapping = null) {
   let best, results, cachedPrimaryHtml = null;
 
   if (typeof title === 'object' && title !== null) {
@@ -1210,7 +1459,27 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
     if (!idMal) idMal = obj.idMal;
     if (!allTitles) allTitles = [obj.title?.english, obj.title?.romaji, obj.title?.native, ...(Array.isArray(obj.synonyms) ? obj.synonyms : [])].filter(t => t && typeof t === 'string');
     if (obj.format === 'MOVIE') isMovie = true;
+    if (!targetMeta) {
+      targetMeta = {
+        year: obj.startDate?.year || obj.year || (obj.releaseDate ? parseInt(obj.releaseDate, 10) : null),
+        format: obj.format,
+        episodes: obj.episodes,
+        romaji: obj.title?.romaji,
+        season: extractSeasonNumber(title)
+      };
+    }
   }
+
+  if (!targetMeta) {
+    targetMeta = {
+      season: extractSeasonNumber(title),
+      format: isMovie ? 'MOVIE' : 'TV',
+      romaji: (allTitles && allTitles[0]) || ''
+    };
+  }
+  const allKnown = Array.from(new Set([title, ...(Array.isArray(allTitles) ? allTitles : [])].filter(Boolean)));
+  const kotoMemKey = animeId ? `${animeId}:${title}` : title;
+  const expectedMal = (idMal || targetMeta?.idMal) ? String(idMal || targetMeta.idMal) : '';
 
   const missKey = String(animeId || title).toLowerCase();
   if (!isFallback && nekoMissCache.has(missKey)) {
@@ -1221,13 +1490,20 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
   }
 
   const LANG_SUFFIXES = {
-    hindi: 'Hindi Dub',
     german: 'German Dub',
     french: 'French Dub',
     italian: 'Italian Dub',
     spanish: 'Spanish Dub'
   };
-  
+
+  // ── Step -1: Reusable Anime Show Session Slug (Zero Search / Instant Play) ──
+  const sessionKnownSlug = targetShowMapping?.neko || (animeId && getVerifiedSlug(animeId, 'neko'));
+  if (sessionKnownSlug && !isFallback) {
+    best = { slug: sessionKnownSlug, title, isMapped: true };
+    results = [best];
+    console.log(`[AniNeko] ⚡ Reusing discovered show slug for ep ${episode}: "${sessionKnownSlug}" (0.00ms, zero search queries)`);
+  }
+
   // ── Step 0A: Server Slug Map (highest priority — covers ALL seeded anime) ──
   // The Cloudflare Worker has verified slugs for 20,000+ anime from bulk seeding.
   // This is the fastest and most accurate path — NO title matching involved.
@@ -1238,7 +1514,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
       const candSeason = extractSeasonNumber(serverMapping.neko);
       const qSeason = extractSeasonNumber(title);
       const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-      const score = Math.max(...allKnown.map(qt => calculateMatchScore({ title: serverMapping.neko.replace(/-/g, ' '), slug: serverMapping.neko }, qt, isMovie)));
+      const score = Math.max(...allKnown.map(qt => calculateMatchScore({ title: serverMapping.neko.replace(/-/g, ' '), slug: serverMapping.neko }, qt, isMovie, targetMeta)));
       if (candSeason === qSeason && score >= 0.75) {
         console.log(`[AniNeko] 🌐 Server slug HIT for ${animeId}: "${serverMapping.neko}" (score: ${score.toFixed(2)})`);
         best = { slug: serverMapping.neko, title };
@@ -1263,7 +1539,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
   const knownSlug = mappedSlug;
 
   if (!best && knownSlug) {
-    best = { slug: knownSlug, title: exactHit?.title || title };
+    best = { slug: knownSlug, title: exactHit?.title || title, isMapped: true };
     results = [best];
     console.log(`[AniNeko] ⚡ Instant Known/Mapped Slug HIT: "${knownSlug}" in 0.00ms`);
   } else if (!best) {
@@ -1311,10 +1587,17 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                   const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore(
                     { title: pageTitleRaw, jp: '', slug: candSlug },
                     qt,
-                    isMovie
+                    isMovie,
+                    targetMeta
                   )));
 
-                  if (titleMatchScore < 0.85) {
+                  const normP = pageTitleRaw.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+                  const hasInclusion = allKnown.some(qt => {
+                    const normQ = qt.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+                    return normP && normQ && (normP.includes(normQ) || normQ.includes(normP));
+                  });
+
+                  if (titleMatchScore < 0.85 && !hasInclusion) {
                     console.warn(`[AniNeko] Slug probe "${candSlug}" returned WRONG ANIME page: "${pageTitleRaw}" (score: ${titleMatchScore.toFixed(2)} < 0.85 for "${title}") — REJECTED`);
                     // Auto-evict this canonical slug from the verified store if it was cached
                     if (animeId) {
@@ -1328,7 +1611,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                             console.warn(`[AniNeko] Auto-evicted poisoned verified slug "${candSlug}" for anime ${animeId}`);
                           }
                         }
-                      } catch {}
+                      } catch { }
                     }
                     return null; // Reject wrong anime
                   }
@@ -1352,7 +1635,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                   const pageTitleRaw = (pageTitleMatch?.[1] || '').replace(/\s*[-–—|]\s*Episode.*$/i, '').replace(/\s*[-–—|]\s*(AniNeko|Watch|Stream).*$/i, '').trim();
                   if (pageTitleRaw) {
                     const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-                    const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: candSlug }, qt, isMovie)));
+                    const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: candSlug }, qt, isMovie, targetMeta)));
                     if (titleMatchScore < 0.85) {
                       console.warn(`[AniNeko] ep-1 slug probe "${candSlug}" returned WRONG ANIME: "${pageTitleRaw}" (score: ${titleMatchScore.toFixed(2)}) — REJECTED`);
                       return null;
@@ -1362,7 +1645,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                   return { slug: candSlug, html: null, score: 0.85 };
                 }
               }
-            } catch (_) {}
+            } catch (_) { }
             return null;
           });
 
@@ -1378,7 +1661,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
               saveVerifiedSlug(animeId, 'neko', validHit.slug, { title });
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // Step 1.5: MAL-Sync primary cross-reference (ground-truth slug lookup before fuzzy search)
@@ -1393,7 +1676,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
             const { slugs, expires } = JSON.parse(cached);
             if (Date.now() < expires) malSyncSlugs = slugs;
           }
-        } catch {}
+        } catch { }
 
         if (!malSyncSlugs) {
           try {
@@ -1421,7 +1704,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                 const pageTitleRaw = (pageH1Match?.[1] || pageTitleMatch?.[1] || '').replace(/\s*[-–—|]\s*Episode.*$/i, '').replace(/\s*[-–—|]\s*(AniNeko|Watch|Stream).*$/i, '').trim();
                 if (!pageTitleRaw) return null;
                 const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-                const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: ms }, qt, isMovie)));
+                const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: ms }, qt, isMovie, targetMeta)));
                 if (titleMatchScore < 0.85) return null;
                 console.log(`[AniNeko] MAL-Sync primary HIT: "${ms}" validated "${pageTitleRaw}" (score: ${titleMatchScore.toFixed(2)})`);
                 return { slug: ms, html: probeHtml, score: titleMatchScore };
@@ -1475,13 +1758,17 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                     const inner = m[2];
                     const nameMatch = inner.match(/<div[^>]*class="[^"]*name[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
                     const jpMatch = inner.match(/data-jp="([^"]+)"/i);
+                    const yrMatch = inner.match(/<span[^>]*class="dot"[^>]*>(\d{4})<\/span>/i);
+                    const fmtMatch = inner.match(/<span[^>]*class="dot"[^>]*>(TV|Movie|OVA|ONA|Special)<\/span>/i);
                     const itemTitle = nameMatch ? cleanAnimeTitle(nameMatch[1].replace(/<[^>]+>/g, '')) : slug;
                     const jp = jpMatch ? cleanAnimeTitle(jpMatch[1]) : '';
-                    addResult({ slug, title: itemTitle, jp });
+                    const year = yrMatch ? parseInt(yrMatch[1], 10) : null;
+                    const format = fmtMatch ? fmtMatch[1].toUpperCase() : null;
+                    addResult({ slug, title: itemTitle, jp, year, format });
                   }
                 }
               }
-            } catch (_) {}
+            } catch (_) { }
           })();
 
           // 2B. Full HTML Filter search (up to 30 items per page with data-jp)
@@ -1491,42 +1778,46 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
                 referer: ANINEKO,
                 timeout: 4500
               });
-              const localRe1 = /<a class="name d-title"([^>]+)>([\s\S]*?)<\/a>/g;
-              const localRe2 = new RegExp(RE_PATTERN_OLD.source, 'g');
+              const localRe1 = /<a\s+class="name d-title"\s+href="[^"]*\/watch\/([^/"\s]+)(?:\/ep-\d+)?"([^>]*)>([\s\S]*?)<\/a>/gi;
               let m;
               let foundAny = false;
 
               while ((m = localRe1.exec(searchHtml)) !== null) {
-                const attrs = m[1];
-                const inner = m[2];
-                const hrefM = attrs.match(/href="[^"]*\/watch\/([^/"\s]+)(?:\/ep-\d+)?"/);
-                const jpM = attrs.match(/data-jp="([^"]+)"/);
-                if (hrefM) {
-                  foundAny = true;
-                  addResult({
-                    slug: hrefM[1],
-                    title: cleanAnimeTitle(inner.replace(/<[^>]+>/g, '')),
-                    jp: jpM ? cleanAnimeTitle(jpM[1]) : ''
-                  });
-                }
+                foundAny = true;
+                const slug = m[1];
+                const attrs = m[2];
+                const inner = m[3];
+                const jpM = attrs.match(/data-jp="([^"]+)"/i);
+                const idx = m.index;
+                const precedingSnippet = searchHtml.slice(Math.max(0, idx - 600), idx);
+                const yrM = precedingSnippet.match(/<span[^>]*class="dot"[^>]*>(\d{4})<\/span>/i);
+                const fmtM = precedingSnippet.match(/<div[^>]*class="right"[^>]*>(TV|Movie|OVA|ONA|Special)<\/div>/i) || precedingSnippet.match(/<span[^>]*class="dot"[^>]*>(TV|Movie|OVA|ONA|Special)<\/span>/i);
+                addResult({
+                  slug,
+                  title: cleanAnimeTitle(inner.replace(/<[^>]+>/g, '')),
+                  jp: jpM ? cleanAnimeTitle(jpM[1]) : '',
+                  year: yrM ? parseInt(yrM[1], 10) : null,
+                  format: fmtM ? fmtM[1].toUpperCase() : null
+                });
               }
               if (!foundAny) {
+                const localRe2 = new RegExp(RE_PATTERN_OLD.source, 'g');
                 while ((m = localRe2.exec(searchHtml)) !== null) {
                   addResult({ slug: m[1], title: cleanAnimeTitle(m[2]), jp: '' });
                 }
               }
-            } catch (_) {}
+            } catch (_) { }
           })();
 
           await Promise.all([p1, p2]);
         }));
 
         // Step 3: Comprehensive Industry-Standard Scoring
-        let maxScore = -1;
+        let maxScore = 0;
         for (const r of results) {
           let score = 0;
           for (const qt of allQueryTitles) {
-            score = Math.max(score, calculateMatchScore(r, qt, isMovie));
+            score = Math.max(score, calculateMatchScore(r, qt, isMovie, targetMeta));
           }
           if (score > maxScore) { maxScore = score; best = r; }
         }
@@ -1608,10 +1899,31 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
         const pageTitleRaw = (pageH1Match?.[1] || pageTitleMatch?.[1] || '').replace(/\s*[-–—|]\s*Episode.*$/i, '').replace(/\s*[-–—|]\s*(AniNeko|Watch|Stream).*$/i, '').trim();
         if (pageTitleRaw && !pageTitleRaw.toLowerCase().includes('not found') && !pageTitleRaw.toLowerCase().includes('404')) {
           const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-          const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: best.slug }, qt, isMovie)));
-          if (titleMatchScore < 0.65) {
+          const titleMatchScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitleRaw, jp: '', slug: best.slug }, qt, isMovie, targetMeta)));
+          const normP = pageTitleRaw.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+          const hasInclusion = allKnown.some(qt => {
+            const normQ = qt.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+            return normP && normQ && (normP.includes(normQ) || normQ.includes(normP));
+          });
+          if (titleMatchScore < 0.65 && !best?.isMapped && !hasInclusion) {
             console.warn(`[AniNeko] Primary page title "${pageTitleRaw}" does NOT match "${title}" (score: ${titleMatchScore.toFixed(2)} < 0.65) — WRONG ANIME DETECTED, discarding AniNeko page`);
             primaryHtml = null;
+          }
+        }
+        if (primaryHtml && animeId) {
+          const allRanges = Array.from(primaryHtml.matchAll(/data-range="\d+-(\d+)"/gi)).map(m => parseInt(m[1], 10));
+          const allNums = Array.from(primaryHtml.matchAll(/data-num(?:ber)?="(\d+)"/gi)).map(m => parseInt(m[1], 10));
+          const maxNekoEp = Math.max(0, ...allRanges, ...allNums);
+          if (maxNekoEp > 0) {
+            try {
+              const curStored = Number(localStorage.getItem(`discovered_ep_count_${animeId}`)) || 0;
+              if (maxNekoEp >= curStored) {
+                localStorage.setItem(`discovered_ep_count_${animeId}`, String(maxNekoEp));
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('anime:discovered_eps', { detail: { animeId, count: maxNekoEp } }));
+                }
+              }
+            } catch (_) { }
           }
         }
       }
@@ -1630,7 +1942,7 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
       try {
         const dubHtml = await clientFetch(`${ANINEKO}/watch/${dubCand.slug}/ep-${episode}`, { referer: ANINEKO, timeout: 6000 });
         if (dubHtml) fetchedPages.push({ html: dubHtml, isDubPage: true });
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1700,8 +2012,8 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
             localStorage.setItem(VERIFIED_SLUGS_KEY, JSON.stringify(store));
           }
         }
-      } catch {}
-      const searchRes = await scrapeAniNeko(title, episode, isMovie, null, allTitles, language, idMal, true);
+      } catch { }
+      const searchRes = await scrapeAniNeko(title, episode, isMovie, null, allTitles, language, idMal, true, targetMeta);
       if (searchRes?.slug && animeId) {
         saveVerifiedSlug(animeId, 'neko', searchRes.slug);
       }
@@ -1755,8 +2067,10 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
   });
 
   for (const s of sortedRaw) {
-    if (seen.has(s.videoUrl)) continue;
-    seen.add(s.videoUrl);
+    const cleanEmbedUrl = (s.videoUrl || '').replace(/[?&]s=tcdn/g, '');
+    const cleanKey = `${cleanEmbedUrl}_${s.isDub ? 'dub' : 'sub'}`;
+    if (seen.has(cleanKey)) continue;
+    seen.add(cleanKey);
 
     // Skip dead embed hosts (dood: DMCA-gone, playmogo: domain parked, bibiemb/vivibebe/ibyteimg: ByteDance 403 Forbidden)
     const sNameLow = s.rawText.toLowerCase();
@@ -1769,21 +2083,20 @@ export async function scrapeAniNeko(title, episode, isMovie = false, animeId = n
     // non-MegaPlay servers like StreamHG and Earnvids, routing them through the wrong referer.
     const embedUrlLow = (s.videoUrl || '').toLowerCase();
     const isMega = embedUrlLow.includes('megaplay') || embedUrlLow.includes('megacloud') ||
-                   embedUrlLow.includes('anineko.es') ||
-                   embedUrlLow.includes('kryntal') || embedUrlLow.includes('norami') ||
-                   embedUrlLow.includes('imgnex') || embedUrlLow.includes('shiora') ||
-                   embedUrlLow.includes('mikora') || embedUrlLow.includes('akirax') ||
-                   embedUrlLow.includes('dokicloud');
+      embedUrlLow.includes('anineko.es') ||
+      embedUrlLow.includes('kryntal') || embedUrlLow.includes('norami') ||
+      embedUrlLow.includes('imgnex') || embedUrlLow.includes('shiora') ||
+      embedUrlLow.includes('mikora') || embedUrlLow.includes('akirax') ||
+      embedUrlLow.includes('dokicloud');
     const serverReferer = isMega ? 'https://megaplay.buzz/' :
-                          (embedUrlLow.includes('otakuhg') || embedUrlLow.includes('cdn-centaurus')) ? 'https://otakuhg.site/' :
-                          (embedUrlLow.includes('otakuvid') || embedUrlLow.includes('dramiyos') || embedUrlLow.includes('acek-cdn')) ? 'https://otakuvid.online/' :
-                          (ANINEKO + '/');
+      (embedUrlLow.includes('otakuhg') || embedUrlLow.includes('cdn-centaurus')) ? 'https://otakuhg.site/' :
+        (embedUrlLow.includes('otakuvid') || embedUrlLow.includes('dramiyos') || embedUrlLow.includes('acek-cdn')) ? 'https://otakuvid.online/' :
+          (ANINEKO + '/');
 
     const serverDisplayName = cleanServerName(s.rawText, s.isDub, s.isHardSub);
     // Subtitles are resolved on-demand via resolveSingleServer → getSources tracks[].
     // The _subtitlesPending flag instructs the resolver to always fetch them even when
     // a cached stream URL is returned.
-    const cleanEmbedUrl = (s.videoUrl || '').replace(/[?&]s=tcdn/g, '');
     const proxiedUrl = formatIframeProxyUrl(cleanEmbedUrl, serverReferer);
 
     servers.push({
@@ -1840,11 +2153,25 @@ async function kotoJsonSearch(domain, keyword) {
   const parsed = JSON.parse(rawText);
   if (parsed.status === 404 || !parsed.result?.html) return [];
   const html = parsed.result.html;
-  const itemRe = /href="(?:https?:\/\/[^\/]+)?\/watch\/(\w[\w%-]*)"[\s\S]*?class="name d-title"[^>]*>([^<]+)<\/div>/g;
+  const itemRe = /<a[^>]*class="item"[^>]*href="[^"]*\/watch\/([^"\/]+)(?:\/ep-\d+)?"[^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   const results = [];
   while ((m = itemRe.exec(html)) !== null) {
-    results.push({ slug: m[1], animeTitle: m[2].trim() });
+    const slug = m[1];
+    const inner = m[2];
+    const nameM = inner.match(/class="[^"]*name[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const jpM = inner.match(/data-jp="([^"]+)"/i);
+    const yrM = inner.match(/<span[^>]*class="dot"[^>]*>(\d{4})<\/span>/i);
+    const fmtM = inner.match(/<span[^>]*class="dot"[^>]*>(TV|Movie|OVA|ONA|Special)<\/span>/i);
+    const tipM = inner.match(/data-tip="(\d+)"/i) || inner.match(/data-id="(\d+)"/i);
+    results.push({
+      slug,
+      animeTitle: nameM ? cleanAnimeTitle(nameM[1].replace(/<[^>]+>/g, '')) : slug,
+      jp: jpM ? cleanAnimeTitle(jpM[1]) : '',
+      year: yrM ? parseInt(yrM[1], 10) : null,
+      format: fmtM ? fmtM[1].toUpperCase() : null,
+      animeId: tipM ? tipM[1] : null
+    });
   }
   return results;
 }
@@ -1856,16 +2183,70 @@ async function kotoJsonSearch(domain, keyword) {
 async function kotoFilterSearch(domain, keyword) {
   const filterUrl = `${domain}/filter?keyword=${encodeURIComponent(keyword)}`;
   const searchHtml = await clientFetch(filterUrl, { referer: domain, timeout: 7000 });
-  const itemRe = /<a\s+class="name d-title"\s+href="([^"]*?\/watch\/([^"\/]+)(?:\/ep-\d+)?)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const itemRe = /<a\s+class="name d-title"\s+href="[^"]*\/watch\/([^/"\s]+)(?:\/ep-\d+)?"([^>]*)>([\s\S]*?)<\/a>/gi;
   let m;
   const results = [];
   while ((m = itemRe.exec(searchHtml)) !== null) {
-    results.push({ fullUrl: m[1], slug: m[2], animeTitle: m[3].replace(/<[^>]*>/g, '').trim() });
+    const slug = m[1];
+    const attrs = m[2];
+    const rawTitle = m[3].replace(/<[^>]*>/g, '').trim();
+    const jpM = attrs.match(/data-jp="([^"]+)"/i);
+    const idx = m.index;
+    const rawPre = searchHtml.slice(Math.max(0, idx - 700), idx);
+    const cardStart = Math.max(
+      rawPre.lastIndexOf('class="item"'),
+      rawPre.lastIndexOf('class="flw-item"'),
+      rawPre.lastIndexOf('<article')
+    );
+    const precedingSnippet = cardStart >= 0 ? rawPre.slice(cardStart) : rawPre.slice(-260);
+    const tipM = precedingSnippet.match(/data-tip="(\d+)"/i) || precedingSnippet.match(/data-id="(\d+)"/i);
+    const fmtM = precedingSnippet.match(/<div[^>]*class="right"[^>]*>(TV|Movie|OVA|ONA|Special)<\/div>/i) || precedingSnippet.match(/<span[^>]*class="dot"[^>]*>(TV|Movie|OVA|ONA|Special)<\/span>/i);
+    const yrM = precedingSnippet.match(/<span[^>]*class="dot"[^>]*>(\d{4})<\/span>/i) || precedingSnippet.match(/<span>(\d{4})<\/span>/i);
+
+    results.push({
+      fullUrl: `${domain}/watch/${slug}`,
+      slug,
+      animeTitle: cleanAnimeTitle(rawTitle),
+      jp: jpM ? cleanAnimeTitle(jpM[1]) : '',
+      year: yrM ? parseInt(yrM[1], 10) : null,
+      format: fmtM ? fmtM[1].toUpperCase() : null,
+      animeId: tipM ? tipM[1] : null
+    });
   }
   return results;
 }
 
-export async function scrapeAniKoto(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english') {
+export async function scrapeAniKoto(title, episode, isMovie = false, animeId = null, allTitles = null, language = 'english', idMal = null, isFallback = false, targetMeta = null, targetShowMapping = null, options = {}) {
+  const { skipCachedSlugs = false } = options || {};
+  if (typeof title === 'object' && title !== null) {
+    const obj = title;
+    title = obj.title?.english || obj.title?.romaji || obj.title?.native || obj.name || '';
+    if (!animeId) animeId = obj.id;
+    if (!idMal) idMal = obj.idMal;
+    if (!allTitles) allTitles = [obj.title?.english, obj.title?.romaji, obj.title?.native, ...(Array.isArray(obj.synonyms) ? obj.synonyms : [])].filter(t => t && typeof t === 'string');
+    if (obj.format === 'MOVIE') isMovie = true;
+    if (!targetMeta) {
+      targetMeta = {
+        year: obj.startDate?.year || obj.year || (obj.releaseDate ? parseInt(obj.releaseDate, 10) : null),
+        format: obj.format,
+        episodes: obj.episodes,
+        romaji: obj.title?.romaji,
+        season: extractSeasonNumber(title)
+      };
+    }
+  }
+
+  if (!targetMeta) {
+    targetMeta = {
+      season: extractSeasonNumber(title),
+      format: isMovie ? 'MOVIE' : 'TV',
+      romaji: (allTitles && allTitles[0]) || ''
+    };
+  }
+  const allKnown = Array.from(new Set([title, ...(Array.isArray(allTitles) ? allTitles : [])].filter(Boolean)));
+  const kotoMemKey = animeId ? `${animeId}:${title}` : title;
+  const expectedMal = (idMal || targetMeta?.idMal) ? String(idMal || targetMeta.idMal) : '';
+
   const missKey = String(animeId || title).toLowerCase();
   if (kotoMissCache.has(missKey)) {
     const exp = kotoMissCache.get(missKey);
@@ -1876,17 +2257,28 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
 
   const domain = ANIKOTO;
 
-  // ── Step 0: Cloudflare Edge Server Mapping (<15ms, zero search) ──
+  // ── Step -1: Reusable Anime Show Session Slug (Zero Search / Instant Play) ──
+  const sessionKnownSlug = !skipCachedSlugs ? (targetShowMapping?.koto || (animeId && getVerifiedSlug(animeId, 'anikoto'))) : null;
+  let sessionKnownId = !skipCachedSlugs ? (targetShowMapping?.kotoId || (animeId && getMappedId(animeId, 'anikoto'))) : null;
+  if (!sessionKnownId && sessionKnownSlug) {
+    sessionKnownId = lsGet(`koto_int_id_${sessionKnownSlug}`);
+  }
   let best = null;
-  if (animeId) {
-    const serverMapping = await getSlugMapping(animeId);
+  if (!skipCachedSlugs && sessionKnownSlug && !isFallback) {
+    best = { slug: sessionKnownSlug, animeTitle: title, animeId: sessionKnownId || null };
+    console.log(`[AniKoto] ⚡ Reusing discovered show slug for ep ${episode}: "${sessionKnownSlug}" (id: ${sessionKnownId || 'auto'}, 0.00ms, zero search queries)`);
+  }
+
+  // ── Step 0: Cloudflare Edge Server Mapping (<15ms, zero search) ──
+  if (!skipCachedSlugs && !best && animeId) {
+    const serverMapping = await getSlugMapping(animeId, { ...(targetMeta || {}), titles: allKnown, title });
     if (serverMapping?.koto && (serverMapping.status === 'verified' || serverMapping.status === 'partial')) {
       const candSeason = extractSeasonNumber(serverMapping.koto);
       const qSeason = extractSeasonNumber(title);
-      const allKnown = Array.from(new Set([title, ...(allTitles || [])].filter(Boolean)));
-      const score = Math.max(...allKnown.map(qt => calculateMatchScore({ title: serverMapping.koto.replace(/-/g, ' '), slug: serverMapping.koto }, qt, isMovie)));
-      if (candSeason === qSeason && score >= 0.75) {
-        console.log(`[AniKoto] 🌐 Server slug HIT for ${animeId}: "${serverMapping.koto}" (id: ${serverMapping.kotoId || 'resolve'})`);
+      const cleanSlugText = serverMapping.koto.replace(/-\d+$/, '').replace(/-/g, ' ');
+      const score = Math.max(...allKnown.map(qt => calculateMatchScore({ title: cleanSlugText, slug: serverMapping.koto }, qt, isMovie, targetMeta)));
+      if (candSeason === qSeason && score >= 0.72) {
+        console.log(`[AniKoto] 🌐 Server slug HIT for ${animeId}: "${serverMapping.koto}" (id: ${serverMapping.kotoId || 'resolve'}, score=${score.toFixed(2)})`);
         best = { slug: serverMapping.koto, animeTitle: title, animeId: serverMapping.kotoId || null };
       } else {
         console.warn(`[AniKoto] 🌐 Server slug REJECTED for ${animeId}: "${serverMapping.koto}" (score: ${score.toFixed(2)}, season: ${candSeason} vs ${qSeason})`);
@@ -1895,7 +2287,7 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
   }
 
   // ── Step 1: ID mapping (Industry-standard ground truth — bypass search & stale cache) ──
-  if (!best) {
+  if (!skipCachedSlugs && !best) {
     const mappedSlug = getMappedSlug(animeId, 'anikoto');
     const mappedInternalId = getMappedId(animeId, 'anikoto');
 
@@ -1906,19 +2298,19 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
   }
 
   // ── Step 2: Search cache (memory first, then localStorage) ──
-  let searchResult = best ? null : kotoSearchCache.get(title);
-  if (!best && !searchResult) {
-    const lsCached = lsGet(lsSearchKey('koto', title));
+  let searchResult = (!skipCachedSlugs && !best) ? kotoSearchCache.get(kotoMemKey) : null;
+  if (!skipCachedSlugs && !best && !searchResult) {
+    const lsCached = lsGet(lsSearchKey('koto', title, animeId, targetMeta));
     if (lsCached) {
       console.log(`[AniKoto] localStorage cache HIT for "${title}" — instant`);
       searchResult = lsCached;
-      kotoSearchCache.set(title, searchResult);
+      kotoSearchCache.set(kotoMemKey, searchResult);
     }
   }
 
   // ── Step 2.5: MAL-Sync primary cross-reference (before fuzzy search) ──
   // Probes MAL-Sync confirmed slugs with title validation — far more reliable than fuzzy matching.
-  if (!searchResult && !best && animeId) {
+  if (!skipCachedSlugs && !searchResult && !best && animeId) {
     const malSyncCacheKey = `malsync_koto_${animeId}`;
     let malSyncSlugs = null;
     try {
@@ -1927,7 +2319,7 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
         const { slugs, expires } = JSON.parse(cachedMs);
         if (Date.now() < expires) malSyncSlugs = slugs;
       }
-    } catch {}
+    } catch { }
 
     if (!malSyncSlugs) {
       try {
@@ -1940,35 +2332,42 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
     }
 
     if (malSyncSlugs?.length) {
-      console.log(`[AniKoto] MAL-Sync primary: checking ${malSyncSlugs.length} slugs for "${title}"`);
+      console.log(`[AniKoto] MAL-Sync primary: checking ${malSyncSlugs.length} slugs in parallel batches for "${title}"`);
       const allQueryTitlesMs = allTitles?.length ? allTitles : [title];
-      for (const ms of malSyncSlugs.slice(0, 6)) {
-        try {
-          const watchUrl = `${domain}/watch/${ms}`;
-          const probeHtml = await clientFetch(watchUrl, { referer: domain, timeout: 3500 });
-          const hasId = probeHtml && (probeHtml.includes('data-id="') || probeHtml.includes('data-id ='));
-          if (!hasId) continue;
-          // Validate title
-          const pageTitleMatch = probeHtml.match(/<title>([^<]+)<\/title>/i);
-          const pageH1Match = probeHtml.match(/<h1[^>]*>([^<]+)<\/h1>/i);
-          const pageTitleRaw = (pageH1Match?.[1] || pageTitleMatch?.[1] || '').replace(/\s*[-–—|]\s*(AniKoto|Watch|Stream).*$/i, '').trim();
-          if (!pageTitleRaw) continue;
-          const msScore = Math.max(...allQueryTitlesMs.map(qt =>
-            calculateMatchScore({ title: pageTitleRaw, slug: ms }, qt, isMovie)
-          ));
-          if (msScore < 0.85) continue;
-          // Extract internal ID from page
-          const idM = probeHtml.match(/data-id="(\d+)"/i);
-          const kotoInternalId = idM?.[1];
-          if (!kotoInternalId) continue;
-          console.log(`[AniKoto] ⚡ MAL-Sync primary HIT: "${ms}" (score: ${msScore.toFixed(2)}, id: ${kotoInternalId})`);
-          best = { slug: ms, animeTitle: title, animeId: kotoInternalId };
-          searchResult = { slug: ms, animeId: kotoInternalId, animeTitle: title, watchUrl };
+      const checkCandidate = async (ms) => {
+        const watchUrl = `${domain}/watch/${ms}`;
+        const probeHtml = await clientFetch(watchUrl, { referer: domain, timeout: 3500 });
+        if (!probeHtml || (!probeHtml.includes('data-id="') && !probeHtml.includes('data-id ='))) return null;
+        const pageTitleMatch = probeHtml.match(/<title>([^<]+)<\/title>/i);
+        const pageH1Match = probeHtml.match(/<h1[^>]*>([^<]+)<\/h1>/i);
+        const pageTitleRaw = (pageH1Match?.[1] || pageTitleMatch?.[1] || '').replace(/\s*[-–—|]\s*(AniKoto|Watch|Stream).*$/i, '').trim();
+        if (!pageTitleRaw) return null;
+        const msScore = Math.max(...allQueryTitlesMs.map(qt =>
+          calculateMatchScore({ title: pageTitleRaw, slug: ms }, qt, isMovie, targetMeta)
+        ));
+        if (msScore < 0.85) return null;
+        const idM = probeHtml.match(/data-id="(\d+)"/i);
+        const kotoInternalId = idM?.[1];
+        if (!kotoInternalId) return null;
+        return { ms, kotoInternalId, msScore, watchUrl };
+      };
+      const candidates = malSyncSlugs.slice(0, 6);
+      for (let i = 0; i < candidates.length; i += 3) {
+        const batch = candidates.slice(i, i + 3);
+        const settled = await Promise.allSettled(batch.map(checkCandidate));
+        const hit = settled
+          .filter(r => r.status === 'fulfilled' && r.value)
+          .map(r => r.value)
+          .sort((a, b) => b.msScore - a.msScore)[0];
+        if (hit) {
+          console.log(`[AniKoto] ⚡ MAL-Sync primary HIT: "${hit.ms}" (score: ${hit.msScore.toFixed(2)}, id: ${hit.kotoInternalId})`);
+          best = { slug: hit.ms, animeTitle: title, animeId: hit.kotoInternalId };
+          searchResult = { slug: hit.ms, animeId: hit.kotoInternalId, animeTitle: title, watchUrl: hit.watchUrl };
           kotoSearchCache.set(title, searchResult);
           lsSet(lsSearchKey('koto', title), searchResult);
-          if (animeId) saveVerifiedSlug(animeId, 'anikoto', ms, { title, confidence: msScore });
+          if (animeId) saveVerifiedSlug(animeId, 'anikoto', hit.ms, { title, confidence: hit.msScore });
           break;
-        } catch { continue; }
+        }
       }
     }
   }
@@ -2015,64 +2414,99 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
     let settled = false;
     // Score results against ALL title variants — best cross-title pairing wins
     const scoreResults = (results) => {
-      // Exact normalized match against any query title (highest priority)
+      // 1. Exact normalized match against any query title or romaji
       for (const qt of allQueryTitles) {
         const normQuery = norm(qt);
-        const exactMatch = results.find(r => norm(r.animeTitle) === normQuery);
-        if (exactMatch) return { best: exactMatch, score: 1.0, isExact: true };
+        const exactMatch = results.find(r => {
+          if (norm(r.animeTitle) === normQuery) return true;
+          if (r.jp && norm(r.jp) === normQuery) return true;
+          if (r.jp && targetMeta?.romaji && norm(r.jp) === norm(targetMeta.romaji)) return true;
+          return false;
+        });
+        if (exactMatch) {
+          const sMatch = calculateMatchScore({ title: exactMatch.animeTitle, jp: exactMatch.jp, slug: exactMatch.slug, year: exactMatch.year, format: exactMatch.format }, qt, isMovie, targetMeta);
+          if (sMatch >= 0.85) return { best: exactMatch, score: Math.max(sMatch, 0.96), isExact: true };
+        }
       }
-      let localBest = null, localMax = -1;
+      let localBest = null, localMax = 0;
       for (const r of results) {
         let s = 0;
         for (const qt of allQueryTitles) {
-          s = Math.max(s, calculateMatchScore({ title: r.animeTitle, slug: r.slug }, qt, isMovie));
+          s = Math.max(s, calculateMatchScore({ title: r.animeTitle, jp: r.jp, slug: r.slug, year: r.year, format: r.format }, qt, isMovie, targetMeta));
         }
         if (s > localMax) { localMax = s; localBest = r; }
       }
       return { best: localBest, score: localMax, isExact: false };
     };
 
-    // Strict confidence threshold: raised to 0.88 (was 0.85) to prevent near-miss wrong anime matches.
-    // AniKoto search results sometimes return romaji-only titles that fuzzy-match unrelated anime.
+    // Strict confidence threshold: 0.88 for confident matches
     const STRICT_MATCH_THRESHOLD = 0.88;
+    let anySearchSucceeded = false;
     const raceResult = await new Promise((resolve) => {
       let pending = strategies.length + 1; // +1 for filter page
       let bestSoFar = null;
+      let earlyTimer = null;
+
       const tryResolve = (results, source = 'fast') => {
+        anySearchSucceeded = true;
         if (settled) return;
         const { best: b, score: s, isExact } = scoreResults(results);
-        // Only terminate race early if an exact match is confirmed
-        if (b && isExact) {
+
+        // Immediate resolution on exact match OR high confidence (>= 0.88)
+        if (b && (isExact || s >= STRICT_MATCH_THRESHOLD)) {
+          if (earlyTimer) clearTimeout(earlyTimer);
           settled = true;
           resolve({ best: b, score: s, source });
           return;
         }
-        // Strict confidence check — reject any random anime
-        if (b && s >= STRICT_MATCH_THRESHOLD) {
+
+        // Potential match (>= 0.75): record and debounce 200ms in case a better query settles
+        if (b && s >= 0.75) {
           if (!bestSoFar || s > bestSoFar.score) bestSoFar = { best: b, score: s, source };
+          if (s >= 0.88 && !earlyTimer) {
+            earlyTimer = setTimeout(() => {
+              if (!settled && bestSoFar) {
+                settled = true;
+                resolve(bestSoFar);
+              }
+            }, 250);
+          }
         }
+
         pending--;
         if (pending <= 0 && !settled) {
+          if (earlyTimer) clearTimeout(earlyTimer);
           settled = true;
           resolve(bestSoFar);
         }
       };
+
       for (const kw of strategies) {
         kotoJsonSearch(domain, kw).then(res => tryResolve(res, 'fast')).catch(() => {
           pending--;
-          if (pending <= 0 && !settled) { settled = true; resolve(bestSoFar); }
+          if (pending <= 0 && !settled) {
+            if (earlyTimer) clearTimeout(earlyTimer);
+            settled = true;
+            resolve(bestSoFar);
+          }
         });
       }
       kotoFilterSearch(domain, primaryCleanTitle).then(results => {
         tryResolve(results, 'filter');
       }).catch(() => {
         pending--;
-        if (pending <= 0 && !settled) { settled = true; resolve(bestSoFar); }
+        if (pending <= 0 && !settled) {
+          if (earlyTimer) clearTimeout(earlyTimer);
+          settled = true;
+          resolve(bestSoFar);
+        }
       });
     });
 
     if (!raceResult) {
-      kotoMissCache.set(missKey, Date.now() + MISS_TTL);
+      if (anySearchSucceeded) {
+        kotoMissCache.set(missKey, Date.now() + MISS_TTL);
+      }
       throw new Error(`No confident match on AniKoto for "${title}"`);
     }
     best = raceResult.best;
@@ -2095,6 +2529,44 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
     if (!kotoInternalId) {
       console.log(`[AniKoto] Fetching watch page to resolve real ID: ${watchUrl}`);
       const watchHtml = await clientFetch(watchUrl, { referer: domain, timeout: 7000 });
+      const h1M = watchHtml.match(/<h1[^>]*class="[^"]*title[^"]*"[^>]*data-jp="([^"]*)"[^>]*>([^<]+)<\/h1>/i)
+        || watchHtml.match(/<h1[^>]*data-jp="([^"]*)"[^>]*class="[^"]*title[^"]*"[^>]*>([^<]+)<\/h1>/i)
+        || watchHtml.match(/<h1[^>]*class="[^"]*title[^"]*"[^>]*>([^<]+)<\/h1>/i)
+        || watchHtml.match(/<h1[^>]*>([^<]+)<\/h1>/i);
+      let pageTitle = '';
+      let pageJp = '';
+      if (h1M) {
+        if (h1M.length >= 3) {
+          pageJp = cleanAnimeTitle(h1M[1]);
+          pageTitle = cleanAnimeTitle(h1M[2]);
+        } else {
+          pageTitle = cleanAnimeTitle(h1M[1]);
+        }
+      } else {
+        const tM = watchHtml.match(/<title>([^<]+)<\/title>/i);
+        if (tM) {
+          pageTitle = cleanAnimeTitle(tM[1].replace(/^\s*Watch\s+/i, '').replace(/\s*(?:English|Sub\/Dub|Online).*$/i, ''));
+        }
+      }
+      if (pageTitle && pageTitle.length > 2 && !/^(anikoto|home|watch|404)/i.test(pageTitle)) {
+        const pageScore = Math.max(...allKnown.map(qt => calculateMatchScore({ title: pageTitle, jp: pageJp, slug: currentSlug }, qt, isMovie, targetMeta)));
+        if (pageScore < 0.35) {
+          console.warn(`[AniKoto] 🚫 Watch page title mismatch for "${title}": got "${pageTitle}" (jp="${pageJp}", score=${pageScore.toFixed(2)}) on slug "${currentSlug}"`);
+          if (animeId) {
+            clearVerifiedSlug(animeId, 'anikoto');
+            evictLocalCache(animeId);
+          }
+          try {
+            localStorage.removeItem(`koto_int_id_${currentSlug}`);
+            localStorage.removeItem(lsSearchKey('koto', title, animeId, targetMeta));
+            localStorage.removeItem(lsSearchKey('koto', title));
+          } catch (_) { }
+          if (!skipCachedSlugs) {
+            return scrapeAniKoto(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, null, { skipCachedSlugs: true });
+          }
+          throw new Error(`Watch page mismatch on AniKoto for "${title}": "${pageTitle}"`);
+        }
+      }
       const idMatch = watchHtml.match(/data-id="(\d+)"/i)
         || watchHtml.match(/const mangaId = (\d+);/i)
         || watchHtml.match(/\/getinfo\/(\d+)/i);
@@ -2102,21 +2574,87 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
       kotoInternalId = idMatch[1];
       console.log(`[AniKoto] Extracted internal animeId: ${kotoInternalId}`);
       lsSet(`koto_int_id_${currentSlug}`, kotoInternalId);
+      if (animeId) saveVerifiedSlug(animeId, 'anikoto', currentSlug, { kotoId: kotoInternalId });
+      searchResult = { slug: currentSlug, animeId: kotoInternalId, animeTitle: pageTitle || currentTitle, watchUrl };
     } else {
       console.log(`[AniKoto] Using verified internal animeId: ${kotoInternalId}`);
+      searchResult = { slug: currentSlug, animeId: kotoInternalId, animeTitle: currentTitle, watchUrl };
     }
 
-    searchResult = { slug: currentSlug, animeId: kotoInternalId, animeTitle: currentTitle, watchUrl };
-    kotoSearchCache.set(title, searchResult);
-    lsSet(lsSearchKey('koto', title), searchResult);
+    kotoSearchCache.set(kotoMemKey, searchResult);
+    lsSet(lsSearchKey('koto', title, animeId, targetMeta), searchResult);
   }
 
   const { slug, animeId: kotoId, animeTitle, watchUrl } = searchResult;
 
-  // Per-episode result cache
+  const evictPoisonedKoto = (reason) => {
+    console.warn(`[AniKoto] 🚫 ${reason} — evicting caches for "${title}" (slug="${slug}", kotoId="${kotoId}")`);
+    kotoSearchCache.delete(kotoMemKey);
+    kotoSearchCache.delete(title);
+    kotoEpCache.delete(`${slug}-${episode}`);
+    kotoEpListCache.delete(kotoId);
+    kotoEpMapCache.delete(kotoId);
+    try {
+      localStorage.removeItem(lsSearchKey('koto', title, animeId, targetMeta));
+      localStorage.removeItem(lsSearchKey('koto', title));
+      localStorage.removeItem(`koto_ep_${slug}-${episode}`);
+      localStorage.removeItem(`koto_eplist_${kotoId}`);
+      localStorage.removeItem(`koto_epmap_${kotoId}`);
+      localStorage.removeItem(`koto_ep_mal_${kotoId}`);
+      localStorage.removeItem(`koto_int_id_${slug}`);
+    } catch (_) { }
+    if (animeId) {
+      clearVerifiedSlug(animeId, 'anikoto');
+      evictLocalCache(animeId);
+    }
+  };
+
+  const publishKotoMaxEp = (mapOrMax) => {
+    if (!animeId) return;
+    const maxEp = typeof mapOrMax === 'number'
+      ? mapOrMax
+      : (mapOrMax && mapOrMax.size > 0 ? Math.max(...mapOrMax.keys()) : 0);
+    if (maxEp > 0) {
+      try {
+        localStorage.setItem(`discovered_ep_count_${animeId}`, String(maxEp));
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('anime:discovered_eps', { detail: { animeId, count: maxEp } }));
+        }
+      } catch (_) { }
+    }
+  };
+
+  // Per-episode result cache (verified against MAL ID when available)
   const cacheKey = `${slug}-${episode}`;
-  if (kotoEpCache.has(cacheKey)) {
-    return kotoEpCache.get(cacheKey);
+  if (!skipCachedSlugs && kotoEpCache.has(cacheKey)) {
+    const cachedEp = kotoEpCache.get(cacheKey);
+    const cachedMalIds = lsGet(`koto_ep_mal_${kotoId}`);
+    const malConflict = expectedMal && (
+      (cachedEp?.verifiedMal && String(cachedEp.verifiedMal) !== expectedMal) ||
+      (Array.isArray(cachedMalIds) && cachedMalIds.length > 0 && !cachedMalIds.includes(expectedMal))
+    );
+    if (malConflict) {
+      evictPoisonedKoto(`Cached episode MAL mismatch (expected ${expectedMal}, cached=${cachedEp?.verifiedMal || cachedMalIds?.join(',')})`);
+      return scrapeAniKoto(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, null, { skipCachedSlugs: true });
+    }
+    publishKotoMaxEp(cachedEp?.maxKotoEp || kotoEpMapCache.get(kotoId));
+    return cachedEp;
+  }
+  const lsCachedEp = !skipCachedSlugs ? lsGet(`koto_ep_${cacheKey}`) : null;
+  if (lsCachedEp?.servers?.length) {
+    const cachedMalIds = lsGet(`koto_ep_mal_${kotoId}`);
+    const malConflict = expectedMal && (
+      (lsCachedEp?.verifiedMal && String(lsCachedEp.verifiedMal) !== expectedMal) ||
+      (Array.isArray(cachedMalIds) && cachedMalIds.length > 0 && !cachedMalIds.includes(expectedMal))
+    );
+    if (malConflict) {
+      evictPoisonedKoto(`Persistent episode MAL mismatch (expected ${expectedMal}, cached=${lsCachedEp?.verifiedMal || cachedMalIds?.join(',')})`);
+      return scrapeAniKoto(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, null, { skipCachedSlugs: true });
+    }
+    kotoEpCache.set(cacheKey, lsCachedEp);
+    publishKotoMaxEp(lsCachedEp?.maxKotoEp || kotoEpMapCache.get(kotoId) || lsGet(`koto_epmap_${kotoId}`) ? Math.max(...Object.keys(lsGet(`koto_epmap_${kotoId}`) || {}).map(Number).filter(Boolean), lsCachedEp?.maxKotoEp || 0) : 0);
+    console.log(`[AniKoto] ⚡ Persistent epCache HIT for "${cacheKey}" (0.01ms)`);
+    return lsCachedEp;
   }
 
   // ── Super-Fast O(1) Episode Lookup Algorithm ──
@@ -2132,7 +2670,16 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
     }
   }
   if (epMap && epMap.has(Number(episode))) {
+    const cachedMalIds = lsGet(`koto_ep_mal_${kotoId}`);
+    if (expectedMal && Array.isArray(cachedMalIds) && cachedMalIds.length > 0 && !cachedMalIds.includes(expectedMal)) {
+      evictPoisonedKoto(`Episode map MAL mismatch (expected ${expectedMal}, got [${cachedMalIds.join(', ')}])`);
+      if (!skipCachedSlugs) {
+        return scrapeAniKoto(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, null, { skipCachedSlugs: true });
+      }
+      throw new Error(`MAL mismatch on AniKoto for "${title}" (expected ${expectedMal}, got ${cachedMalIds.join(',')})`);
+    }
     targetIds = epMap.get(Number(episode));
+    publishKotoMaxEp(epMap);
   }
 
   // If not found in epMap, the episode might have recently aired (stale cache).
@@ -2159,7 +2706,7 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
       const epsResp = await clientFetch(epsUrl, {
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
         referer: watchUrl,
-        timeout: 6000
+        timeout: 4500
       });
       const epsParsed = JSON.parse(epsResp);
       if (epsParsed.status !== 200 || !epsParsed.result) {
@@ -2169,16 +2716,31 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
       if (!epsHtml) throw new Error(`Empty episode HTML for ${animeTitle}`);
       kotoEpListCache.set(kotoId, epsHtml);
       lsSet(`koto_eplist_${kotoId}`, epsHtml);
+      if (animeId) recordAnimeEpisodeListDubs(animeId, epsHtml);
+    }
+    if (animeId && epsHtml) recordAnimeEpisodeListDubs(animeId, epsHtml);
+
+    // ── Ground-Truth MAL Verification via episode list data-mal ──
+    if (epsHtml) {
+      const malIds = [...new Set([...epsHtml.matchAll(/data-mal="(\d+)"/gi)].map(m => m[1]).filter(x => Number(x) > 0))];
+      if (malIds.length > 0) {
+        lsSet(`koto_ep_mal_${kotoId}`, malIds);
+      }
+      if (expectedMal && malIds.length > 0 && !malIds.includes(expectedMal)) {
+        evictPoisonedKoto(`MAL ID mismatch (expected MAL ${expectedMal}, got [${malIds.join(', ')}])`);
+        if (!skipCachedSlugs) {
+          return scrapeAniKoto(title, episode, isMovie, animeId, allTitles, language, idMal, isFallback, targetMeta, null, { skipCachedSlugs: true });
+        }
+        throw new Error(`MAL mismatch on AniKoto for "${title}" (expected ${expectedMal}, got ${malIds.join(',')})`);
+      }
     }
 
-    // Direct Boyer-Moore needle search (0.05 ms search directly for data-num="N")
-    const epNumStr = String(episode);
-    const needle = `data-num="${epNumStr}"`;
-    const idx = epsHtml.indexOf(needle);
-    if (idx !== -1) {
-      const start = Math.max(0, idx - 100);
-      const snippet = epsHtml.slice(start, idx + 400);
-      const mIds = snippet.match(/data-ids="([^"]+)"/);
+    // Direct Boyer-Moore needle search scoped strictly to the opening <a ...> anchor tag
+    const epNumStr = String(episode).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const anchorRe = new RegExp(`<a\\b[^>]*\\bdata-num="${epNumStr}"[^>]*>`, 'i');
+    const aMatch = epsHtml.match(anchorRe);
+    if (aMatch) {
+      const mIds = aMatch[0].match(/\bdata-ids="([^"]+)"/i);
       if (mIds) {
         targetIds = mIds[1];
       }
@@ -2200,6 +2762,15 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
       lsSet(`koto_epmap_${kotoId}`, Object.fromEntries(epMap));
       if (!targetIds && epMap.has(Number(episode))) {
         targetIds = epMap.get(Number(episode));
+      }
+      const maxKotoEp = Math.max(...epMap.keys());
+      if (animeId && maxKotoEp > 0) {
+        try {
+          localStorage.setItem(`discovered_ep_count_${animeId}`, String(maxKotoEp));
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('anime:discovered_eps', { detail: { animeId, count: maxKotoEp } }));
+          }
+        } catch (_) { }
       }
     }
 
@@ -2261,9 +2832,11 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
   // ⚡ NEVER prioritize or map to HD-1 (s=tcdn / TikTok CDN is blocked in multiple regions like India)
   // Instead, AniHD maps to Vidstream-2 (standard clean MegaPlay CDN) or HD-2 (Akirax)
   const ALLOWED_SERVERS = [
-    { match: name => /vidstream-?2/i.test(name) || name === 'HD-2', label: 'AniHD', isHLS: false },
-    { match: name => (/vidstream/i.test(name) && !/vidstream-?2/i.test(name)) || /mega/i.test(name) || name === 'HD-1', label: 'MegaPlay', isHLS: false },
-    { match: name => /vidstream-?1/i.test(name) || /vidplay|vidtube/i.test(name), label: 'AniVid', isHLS: false },
+    { match: name => /vidstream-?2/i.test(name), label: 'AniHD', isHLS: false },
+    { match: name => /vidstream-?1/i.test(name), label: 'AniHD-1', isHLS: false },
+    { match: name => name === 'HD-2', label: 'AniHD-B', isHLS: false },
+    { match: name => (/vidstream/i.test(name) && !/vidstream-?[12]/i.test(name)) || /mega/i.test(name) || name === 'HD-1', label: 'MegaPlay', isHLS: false },
+    { match: name => /vidplay|vidtube/i.test(name), label: 'AniVid', isHLS: false },
   ];
 
   const filteredServers = [];
@@ -2292,13 +2865,22 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
           timeout: 3000
         });
         const parsed = JSON.parse(resp);
-        let embedUrl = (parsed.result?.url || '').replace(/[?&]s=tcdn/g, '');
+        let embedUrl = parsed.result?.url || '';
+        if (embedUrl.includes('s=tcdn')) {
+          try {
+            const u = new URL(embedUrl);
+            u.searchParams.delete('s');
+            embedUrl = u.toString();
+          } catch (_) {
+            embedUrl = embedUrl.replace(/([?&])s=tcdn(&|$)/g, (_, p1, p2) => (p1 === '?' && p2 === '&' ? '?' : p2 ? p1 : ''));
+          }
+        }
         if (!embedUrl) return null;
 
         let serverReferer = domain + '/';
         try {
           if (embedUrl) serverReferer = new URL(embedUrl).origin + '/';
-        } catch (_) {}
+        } catch (_) { }
 
         const displayName = s.type === 'dub' && !s.label.includes('DUB') ? `${s.label} (DUB)` : s.label;
 
@@ -2337,8 +2919,17 @@ export async function scrapeAniKoto(title, episode, isMovie = false, animeId = n
     throw new Error(`Failed to resolve KotoHD/KotoVid stream URLs for episode ${episode}`);
   }
 
-  const resultData = { servers, animeTitle, slug };
+  const maxKotoEpFound = epMap && epMap.size > 0 ? Math.max(...epMap.keys()) : 0;
+  const resultData = {
+    servers,
+    animeTitle,
+    slug,
+    kotoId,
+    ...(expectedMal ? { verifiedMal: expectedMal } : {}),
+    ...(maxKotoEpFound > 0 ? { maxKotoEp: maxKotoEpFound } : {})
+  };
   kotoEpCache.set(cacheKey, resultData);
+  lsSet(`koto_ep_${cacheKey}`, resultData);
   return resultData;
 }
 
@@ -2367,7 +2958,7 @@ function setStreamCache(animeId, episode, sourceType, data) {
   try {
     const key = `animetsu_stream_${animeId}_${episode}_${sourceType}`;
     localStorage.setItem(key, JSON.stringify({ data, expires: Date.now() + STREAM_CACHE_TTL_MS }));
-  } catch {}
+  } catch { }
 }
 
 // Fetches a stream URL from Animetsu ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â all servers race in PARALLEL, fastest wins.
@@ -2426,7 +3017,7 @@ export async function scrapeAnimetsu(title, episode, isMovie = false) {
           });
           break;
         }
-      } catch {}
+      } catch { }
     }
 
     if (!results.length) throw new Error(`Anime not found on Animetsu`);

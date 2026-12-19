@@ -9,6 +9,8 @@
  *   - Layer 4: Term Frequency / TF-IDF for description/genres (20% weight)
  */
 
+import { cppComputeTextBatchScores } from './cppEngine.js';
+
 // Popular anime alias/acronym dictionary
 const ALIASES = {
   'fma': ['fullmetal alchemist', 'fullmetal alchemist: brotherhood', 'hagane no renkinjutsushi'],
@@ -57,21 +59,40 @@ function diceCoefficient(str1, str2) {
 }
 
 // ── Layer 3 Helpers: Levenshtein Distance ─────────────────────────
+// High-performance single-pass Levenshtein with O(min(N,M)) memory and zero 2D array allocations
 function levenshtein(a, b) {
-  const tmp = [];
-  for (let i = 0; i <= a.length; i++) tmp[i] = [i];
-  for (let j = 0; j <= b.length; j++) tmp[0][j] = j;
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  // If length difference is greater than 3, typo distance cannot be an acceptable match
+  if (Math.abs(a.length - b.length) > 3) return 4;
 
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      tmp[i][j] = Math.min(
-        tmp[i - 1][j] + 1, // deletion
-        tmp[i][j - 1] + 1, // insertion
-        tmp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1) // substitution
-      );
-    }
+  let s1 = a;
+  let s2 = b;
+  if (s1.length > s2.length) {
+    s1 = b;
+    s2 = a;
   }
-  return tmp[a.length][b.length];
+
+  const len1 = s1.length;
+  const len2 = s2.length;
+  let v0 = new Int32Array(len1 + 1);
+  let v1 = new Int32Array(len1 + 1);
+
+  for (let i = 0; i <= len1; i++) v0[i] = i;
+
+  for (let i = 0; i < len2; i++) {
+    v1[0] = i + 1;
+    const s2Char = s2.charCodeAt(i);
+    for (let j = 0; j < len1; j++) {
+      const cost = s1.charCodeAt(j) === s2Char ? 0 : 1;
+      v1[j + 1] = Math.min(v1[j] + 1, v0[j + 1] + 1, v0[j] + cost);
+    }
+    const tmp = v0;
+    v0 = v1;
+    v1 = tmp;
+  }
+  return v0[len1];
 }
 
 function levenshteinSimilarity(str1, str2) {
@@ -190,10 +211,15 @@ function getTfidfScore(query, anime) {
       matches++;
     }
     
-    // Match in description
+    // Match in description (zero-allocation count loop)
     if (desc.includes(w)) {
-      // Simple term frequency count
-      const occurrences = desc.split(w).length - 1;
+      let occurrences = 0;
+      let pos = 0;
+      while ((pos = desc.indexOf(w, pos)) !== -1) {
+        occurrences++;
+        pos += w.length;
+        if (occurrences >= 3) break;
+      }
       wordScore += Math.min(occurrences * 0.5, 1.5);
       matches++;
     }
@@ -224,12 +250,43 @@ export function getFusedScore(query, anime) {
  * Ranks and filters an array of anime objects based on the 4-layer matching score.
  */
 export function searchAndRankAnime(query, animes) {
-  if (!query || !query.trim()) return animes;
+  if (!query || !query.trim() || !Array.isArray(animes) || animes.length === 0) return animes;
 
-  const scored = animes.map(anime => {
-    const score = getFusedScore(query, anime);
-    return { anime, score };
-  });
+  // Batch-evaluate Layers 2 & 3 (Sørensen-Dice + Levenshtein) in native C++ JSI when mounted
+  const batchTitles = [];
+  const titleSpan = new Array(animes.length);
+  for (let i = 0; i < animes.length; i++) {
+    const a = animes[i];
+    const start = batchTitles.length;
+    if (a?.title?.english) batchTitles.push(String(a.title.english));
+    if (a?.title?.romaji) batchTitles.push(String(a.title.romaji));
+    titleSpan[i] = [start, batchTitles.length];
+  }
+
+  const cppScores = batchTitles.length > 0 ? cppComputeTextBatchScores(query, batchTitles) : null;
+
+  const scored = new Array(animes.length);
+  for (let i = 0; i < animes.length; i++) {
+    const anime = animes[i];
+    let score;
+    if (cppScores) {
+      const [start, end] = titleSpan[i];
+      let maxDice = 0;
+      let maxLev = 0;
+      for (let idx = start; idx < end; idx++) {
+        const d = cppScores[idx * 2];
+        const l = cppScores[idx * 2 + 1];
+        if (d > maxDice) maxDice = d;
+        if (l > maxLev) maxLev = l;
+      }
+      const s1 = getAliasScore(query, anime);
+      const s4 = getTfidfScore(query, anime);
+      score = (s1 * 0.35) + (maxDice * 0.25) + (maxLev * 0.20) + (s4 * 0.20);
+    } else {
+      score = getFusedScore(query, anime);
+    }
+    scored[i] = { anime, score };
+  }
 
   // Filter out completely unrelated anime, keep only those with non-zero match scores
   const filtered = scored.filter(item => item.score > 0.05);

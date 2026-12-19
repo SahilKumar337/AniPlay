@@ -1,42 +1,42 @@
-# AniPlay Production ProGuard / R8 Optimization Rules
-
-# ── App Native Plugins & Service ──────────────────────────────────────────────
+# Project-specific ProGuard / R8 keep rules for AniPlay Native release builds
 -keep class com.aniplay.aniplay.** { *; }
--keepclassmembers class com.aniplay.aniplay.** { *; }
-
-# ── Capacitor Core & Plugin Interfaces ─────────────────────────────────────────
--keep class com.getcapacitor.** { *; }
--keepclassmembers class com.getcapacitor.** { *; }
--keep public class * extends com.getcapacitor.Plugin {
-    public *;
-}
--keepclassmembers class * extends com.getcapacitor.Plugin {
-    @com.getcapacitor.PluginMethod public *;
-    @com.getcapacitor.annotation.ActivityCallback public *;
-    @com.getcapacitor.annotation.PermissionCallback public *;
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+    @com.facebook.react.bridge.ReactMethod <methods>;
+    native <methods>;
 }
 
-# ── JavaScript Interface & WebView Bridge ──────────────────────────────────────
--keepattributes JavascriptInterface
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+# React Native core & New Architecture (Fabric / TurboModules / JNI)
+-keep class com.facebook.react.** { *; }
+-keep class com.facebook.jni.** { *; }
+-keep class com.facebook.hermes.** { *; }
 
-# ── FFmpegKit (Muxing & Remuxing Engine) ──────────────────────────────────────
--keep class com.arthenica.ffmpegkit.** { *; }
--keepclassmembers class com.arthenica.ffmpegkit.** { *; }
--dontwarn com.arthenica.ffmpegkit.**
+# Software Mansion stack (Reanimated, Worklets, Gesture Handler, Screens)
+-keep class com.swmansion.reanimated.** { *; }
+-keep class com.swmansion.worklets.** { *; }
+-keep class com.swmansion.gesturehandler.** { *; }
+-keep class com.swmansion.rnscreens.** { *; }
 
-# ── OkHttp & Okio (Parallel Chunk Downloader) ──────────────────────────────────
--keep class okhttp3.** { *; }
--keep interface okhttp3.** { *; }
--keep class okio.** { *; }
--keep interface okio.** { *; }
+# Expo Modules Core + expo-video / expo-image / navigation-bar / system-ui
+-keep class expo.modules.** { *; }
+-keep class * extends expo.modules.kotlin.modules.Module { *; }
+-keep class com.bumptech.glide.** { *; }
+
+# ExoPlayer / Media3 (HLS / extractors / renderers / reflection)
+-keep class androidx.media3.** { *; }
+
+# UI & storage native modules
+-keep class com.horcrux.svg.** { *; }
+-keep class com.th3rdwave.safeareacontext.** { *; }
+-keep class com.shopify.reactnative.flash_list.** { *; }
+-keep class com.reactnativecommunity.asyncstorage.** { *; }
+
+# OkHttp / Cronet / Annotations benign R8 suppressions
+-keep class org.chromium.net.** { *; }
+-dontwarn org.chromium.**
+-dontwarn com.google.errorprone.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn javax.annotation.**
--dontwarn org.conscrypt.**
--dontwarn org.bouncycastle.**
--dontwarn org.openjsse.**
-
-# ── AndroidX SplashScreen & Core ───────────────────────────────────────────────
--keep class androidx.core.splashscreen.** { *; }
--dontwarn androidx.core.splashscreen.**
+-dontwarn java.lang.invoke.StringConcatFactory
+-dontwarn org.codehaus.**

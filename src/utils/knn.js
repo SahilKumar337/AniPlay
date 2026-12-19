@@ -10,6 +10,8 @@
  * Use KNN to find the K nearest neighbors to the user's watch profile.
  */
 
+import { cppComputeKnnDistances } from './cppEngine.js';
+
 const GENRES = [
   'Action','Adventure','Comedy','Drama','Fantasy',
   'Horror','Mecha','Mystery','Romance','Sci-Fi',
@@ -62,10 +64,11 @@ export function getUserProfileVector(recentlyViewed) {
   let totalWeight = 0;
 
   recentlyViewed.forEach((item, index) => {
-    if (!item || !item.anime) return;
+    const target = item?.anime || item;
+    if (!target) return;
     // Recency weighting: more recent items have higher weight
     const weight = 1.0 / (index + 1);
-    const vec = getFeatureVector(item.anime);
+    const vec = getFeatureVector(target);
     for (let i = 0; i < vec.length; i++) {
       profile[i] += vec[i] * weight;
     }
@@ -107,14 +110,32 @@ export function rankAnimeByKnn(animes, recentlyViewed) {
     return animes;
   }
 
+  const valid = animes.filter(Boolean);
+  if (valid.length === 0) return animes;
+
   const profileVec = getUserProfileVector(recentlyViewed);
-  
-  // Calculate distance for each anime
-  const scored = animes.filter(Boolean).map(anime => {
-    const vec = getFeatureVector(anime);
-    const distance = getDistance(profileVec, vec);
-    return { anime, distance };
-  });
+  const dim = profileVec.length;
+
+  // Offload batch Euclidean matrix computation cleanly to C++ JSI when available
+  const flatMatrix = new Array(valid.length * dim);
+  const vectors = new Array(valid.length);
+  for (let i = 0; i < valid.length; i++) {
+    const vec = getFeatureVector(valid[i]);
+    vectors[i] = vec;
+    const base = i * dim;
+    for (let d = 0; d < dim; d++) {
+      flatMatrix[base + d] = vec[d];
+    }
+  }
+
+  const cppDists = cppComputeKnnDistances(profileVec, flatMatrix, valid.length, dim);
+  const scored = new Array(valid.length);
+  for (let i = 0; i < valid.length; i++) {
+    scored[i] = {
+      anime: valid[i],
+      distance: cppDists ? cppDists[i] : getDistance(profileVec, vectors[i]),
+    };
+  }
 
   // Sort by distance ascending (closest first)
   scored.sort((a, b) => a.distance - b.distance);

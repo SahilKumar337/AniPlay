@@ -1,45 +1,64 @@
 import { createClient } from '@supabase/supabase-js';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { ensureLegacyCapacitorMigration } from '../utils/rnPolyfills.js';
+import { resolveStableDeviceId } from '../utils/deviceHeartbeat.js';
+import { reportAppEvent } from './adminService.js';
 
-const supabaseUrl     = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL)     || '';
-const supabaseAnonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
+const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://mvegjpstqfakfyvqmjaa.supabase.co';
+const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || 'sb_publishable_x012bKrRN9TDkreJb6sAZg_amEfWIIf';
+
+const authStorage = {
+  getItem: (key) => ensureLegacyCapacitorMigration().catch(() => {}).then(() => AsyncStorage.getItem(key)),
+  setItem: (key, value) => AsyncStorage.setItem(key, value),
+  removeItem: (key) => AsyncStorage.removeItem(key),
+};
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
-    // Persist session in localStorage so getSession() is always local (no network)
+    storage: authStorage,
+    autoRefreshToken: true,
     persistSession: true,
     detectSessionInUrl: false,
-    // Use PKCE so deep-link auth works correctly on Android
     flowType: 'pkce',
   },
-  // Disable Realtime entirely — we don't use it and it generates constant egress
   realtime: { params: { eventsPerSecond: 0 } },
   global: {
-    headers: { 'x-client-info': 'aniplay-android' },
+    headers: { 'x-client-info': 'aniplay-react-native' },
   },
 });
 
-/* ── getLocalUser ──────────────────────────────────────────────────
-   Reads the cached session from localStorage — NO network request.
-   Use this in all write helpers instead of supabase.auth.getUser()
-   which hits the Supabase auth server every call.
-──────────────────────────────────────────────────────────────────── */
+let _sessionInFlight = null;
 async function getLocalUser() {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    return session?.user ?? null;
-  } catch (_) {
-    return null;
-  }
+  if (_sessionInFlight) return _sessionInFlight;
+  _sessionInFlight = (async () => {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user) {
+        const expMs = Number(session.expires_at || 0) * 1000;
+        if (expMs > 0 && expMs - Date.now() < 60_000) {
+          try {
+            const refreshed = await supabase.auth.refreshSession();
+            if (refreshed?.data?.session?.user) {
+              return refreshed.data.session.user;
+            }
+          } catch (_) {}
+        }
+        return session.user;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      _sessionInFlight = null;
+    }
+  })();
+  return _sessionInFlight;
 }
 
-// Legacy export — now uses local cache instead of network
 export async function getCloudUser() {
   return getLocalUser();
 }
 
-/**
- * ── Auth APIs ──
- */
 export async function cloudSignUp(email, password, nickname) {
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanPassword = (password || '').trim();
@@ -53,10 +72,19 @@ export async function cloudSignUp(email, password, nickname) {
     password: cleanPassword,
     options: {
       emailRedirectTo: 'aniplay://auth/callback',
-      data: { nickname: cleanNick }
-    }
+      data: { nickname: cleanNick },
+    },
   });
   if (error) throw error;
+  reportAppEvent({
+    eventType: 'signup',
+    title: `New Account: ${cleanNick}`,
+    body: `Registered via app (${cleanEmail.split('@')[0]})`,
+    actorName: cleanNick,
+    userId: data?.user?.id || null,
+    dedupKey: `signup:${cleanEmail}`,
+    dedupWindowMs: 60_000,
+  }).catch(() => {});
   return data;
 }
 
@@ -65,10 +93,7 @@ export async function cloudSignIn(email, password) {
   const cleanPassword = (password || '').trim();
   if (!cleanEmail || !cleanPassword) throw new Error('Email and password are required.');
 
-  let { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password: cleanPassword });
-
-  // Android keyboard autofill often appends trailing whitespace, adds autocapitalization,
-  // or changes special characters. Retry with trimmed password if first attempt failed.
+  const { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password: cleanPassword });
   if (error && error.message?.includes('Invalid login credentials')) {
     const rawPw = password || '';
     if (rawPw !== cleanPassword) {
@@ -76,7 +101,6 @@ export async function cloudSignIn(email, password) {
       if (!retry.error) return retry.data;
     }
   }
-
   if (error) throw error;
   return data;
 }
@@ -86,7 +110,7 @@ export async function cloudResetPassword(email) {
   if (!cleanEmail) throw new Error('Email address is required.');
 
   const { data, error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-    redirectTo: 'aniplay://auth/callback'
+    redirectTo: 'aniplay://auth/callback',
   });
   if (error) throw error;
   return data;
@@ -97,10 +121,65 @@ export async function cloudUpdatePassword(newPassword) {
   if (!cleanPassword || cleanPassword.length < 6) {
     throw new Error('Password must be at least 6 characters.');
   }
-
   const { data, error } = await supabase.auth.updateUser({ password: cleanPassword });
   if (error) throw error;
   return data;
+}
+
+export async function cloudVerifyRecoveryOtp(email, token) {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const cleanToken = (token || '').trim();
+  if (!cleanEmail || !cleanToken) {
+    throw new Error('Email and verification code are required.');
+  }
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: cleanEmail,
+    token: cleanToken,
+    type: 'recovery',
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function handleAuthCallbackUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.includes('auth/callback')) {
+    return { handled: false };
+  }
+  try {
+    const [, queryAndHash = ''] = rawUrl.split('?');
+    const [queryStr = '', hashFromQ = ''] = queryAndHash.split('#');
+    const hashStr = hashFromQ || (rawUrl.includes('#') ? rawUrl.split('#')[1] || '' : '');
+    const qParams = new URLSearchParams(queryStr);
+    const hParams = new URLSearchParams(hashStr);
+
+    const errDesc = qParams.get('error_description') || hParams.get('error_description') || qParams.get('error') || hParams.get('error');
+    if (errDesc) {
+      return { handled: true, type: 'error', error: decodeURIComponent(errDesc.replace(/\+/g, ' ')) };
+    }
+
+    const type = qParams.get('type') || hParams.get('type') || '';
+    const code = qParams.get('code');
+    if (code) {
+      const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+      if (error) return { handled: true, type: 'error', error: error.message };
+      return { handled: true, type: type || 'pkce', session: data?.session || null };
+    }
+
+    const accessToken = hParams.get('access_token') || qParams.get('access_token');
+    const refreshToken = hParams.get('refresh_token') || qParams.get('refresh_token');
+    if (accessToken && refreshToken) {
+      const { data, error } = await supabase.auth.setSession({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+      });
+      if (error) return { handled: true, type: 'error', error: error.message };
+      return { handled: true, type: type || 'session', session: data?.session || null };
+    }
+
+    return { handled: false };
+  } catch (err) {
+    return { handled: true, type: 'error', error: err?.message || 'Auth link error' };
+  }
 }
 
 export async function cloudSignOut() {
@@ -108,208 +187,214 @@ export async function cloudSignOut() {
     const { error } = await supabase.auth.signOut();
     if (error) console.warn('[Supabase] Remote signOut returned error:', error.message);
   } catch (err) {
-    console.warn('[Supabase] Remote signOut failed (likely offline):', err.message);
+    console.warn('[Supabase] Remote signOut failed:', err.message);
   } finally {
-    // Unconditionally purge all Supabase auth tokens from localStorage and sessionStorage
-    // Ensures user is always logged out locally even during network partitions or offline mode.
     try {
-      if (typeof localStorage !== 'undefined') {
-        for (let i = localStorage.length - 1; i >= 0; i--) {
-          const k = localStorage.key(i);
-          if (k && (k.startsWith('sb-') || k.includes('auth-token') || k === 'aniplay_last_sync_at')) {
-            localStorage.removeItem(k);
-          }
-        }
-      }
-      if (typeof sessionStorage !== 'undefined') {
-        for (let i = sessionStorage.length - 1; i >= 0; i--) {
-          const k = sessionStorage.key(i);
-          if (k && (k.startsWith('sb-') || k.includes('auth-token'))) {
-            sessionStorage.removeItem(k);
-          }
-        }
-      }
-      // Also purge any cached Capacitor Preferences cloud credentials
-      try {
-        const { Preferences } = await import('@capacitor/preferences');
-        await Preferences.remove({ key: 'aniplay_cloud_credentials' }).catch(() => {});
-      } catch (_) {}
+      const keys = await AsyncStorage.getAllKeys();
+      const authKeys = (keys || []).filter(k =>
+        k.startsWith('sb-') || k.includes('auth-token') || k === 'aniplay_cloud_credentials'
+      );
+      if (authKeys.length > 0) await AsyncStorage.multiRemove(authKeys);
+      localStorage?.removeItem?.('aniplay_last_sync_at');
     } catch (_) {}
   }
 }
 
-/**
- * ── Watchlist ──
- *
- * EGRESS OPTIMIZATION:
- *   • Only select the columns we actually use (not select('*'))
- *   • Accept an optional `since` ISO timestamp → only fetches rows updated
- *     after that time (incremental sync instead of full table download)
- */
 export async function fetchCloudWatchlist(since = null) {
   const user = await getLocalUser();
   if (!user) return [];
 
   let query = supabase
     .from('watchlist')
-    .select('anime_id, status, favorite, progress, updated_at')   // ← no select('*')
+    .select('anime_id, status, favorite, progress, updated_at')
     .eq('user_id', user.id);
 
-  if (since) {
-    query = query.gt('updated_at', since);                         // ← incremental sync
-  }
+  if (since) query = query.gt('updated_at', since);
 
   const { data, error } = await query;
   if (error) throw error;
   return data || [];
 }
 
-/**
- * Sync a single anime's progress (used from AnimePage / player on episode change).
- * Uses local session — no extra auth network call.
- */
 export async function syncCloudProgress(animeId, status, favorite, progressObj) {
   const user = await getLocalUser();
-  if (!user) return null;
+  if (!user || !animeId) return null;
 
-  // Check if row exists (select only 'id' — minimal egress)
-  const { data: existing, error: checkError } = await supabase
-    .from('watchlist')
-    .select('id')
-    .eq('user_id', user.id)
-    .eq('anime_id', String(animeId))
-    .maybeSingle();
-
-  if (checkError) throw checkError;
-
+  const updatedAtMs = Number(progressObj?.updatedAt || Date.now());
   const payload = {
-    user_id:    user.id,
-    anime_id:   String(animeId),
-    status:     status || 'watching',
-    favorite:   !!favorite,
-    // ── EGRESS OPTIMIZATION: store ONLY episode + timestamp, not anime metadata.
-    // Anime metadata (title, cover, genres etc.) is stored locally and fetched from AniList.
-    // Storing it here was ~450 bytes/row per sync — removed to save bandwidth.
-    progress:   { episode: progressObj?.episode ?? null, timestamp: progressObj?.timestamp ?? null },
-    updated_at: new Date().toISOString()
+    user_id: user.id,
+    anime_id: String(animeId),
+    status: status || 'Watching',
+    favorite: !!favorite,
+    progress: {
+      episode: progressObj?.episode ?? null,
+      timestamp: progressObj?.timestamp ?? null,
+      duration: progressObj?.duration ?? null,
+      ...(progressObj?.anime ? {
+        anime: {
+          id: progressObj.anime.id,
+          idMal: progressObj.anime.idMal || null,
+          title: {
+            romaji: progressObj.anime.title?.romaji || progressObj.anime.title?.english || progressObj.anime.title?.native || '',
+            english: progressObj.anime.title?.english || progressObj.anime.title?.romaji || '',
+          },
+          coverImage: {
+            medium: progressObj.anime.coverImage?.medium || progressObj.anime.coverImage?.large || '',
+            large: progressObj.anime.coverImage?.large || progressObj.anime.coverImage?.extraLarge || progressObj.anime.coverImage?.medium || '',
+          },
+          episodes: progressObj.anime.episodes || null,
+          format: progressObj.anime.format || null,
+        },
+      } : {}),
+    },
+    updated_at: new Date(updatedAtMs > 0 ? updatedAtMs : Date.now()).toISOString(),
   };
 
-  if (existing?.id) {
-    const { data, error } = await supabase
-      .from('watchlist')
-      .update(payload)
-      .eq('id', existing.id)
-      .select('id');              // ← only return id, not full row
-    if (error) throw error;
-    return data;
-  } else {
-    const { data, error } = await supabase
-      .from('watchlist')
-      .insert([payload])
-      .select('id');              // ← only return id
-    if (error) throw error;
-    return data;
-  }
+  const { data, error } = await supabase
+    .from('watchlist')
+    .upsert(payload, { onConflict: 'user_id,anime_id' })
+    .select('id');
+  if (error) throw error;
+  return data;
 }
 
-/**
- * ── One-time bulk backup on app update ──────────────────────────────────────
- *
- * Triggered once per version bump (gated by versionCode in Capacitor Preferences).
- * Algorithm:
- *   1. Fetch only existing anime_ids from Supabase (select 'anime_id' only → minimal egress ~1 byte/row)
- *   2. Diff against local watchlist/progress to find entries NOT yet in cloud
- *   3. Bulk-upsert only the missing rows (writes = free, tiny response egress)
- *
- * EGRESS IMPACT:
- *   • Step 1 read:  ~10 bytes × N rows (e.g. 100 anime → ~1KB egress, once per update)
- *   • Step 3 write: free (uploads are not egress)
- *   • Write responses: ~200 bytes total
- *   Net: ~1–2 KB egress per user per update — completely negligible.
- */
-export async function backupLocalDataOnUpdate(watchlist = {}, progress = {}, favorites = {}) {
+export async function removeCloudWatchlistItem(animeId) {
   const user = await getLocalUser();
-  if (!user) return { backed_up: 0, skipped: 0 };
+  if (!user || !animeId) return null;
+  const { error } = await supabase
+    .from('watchlist')
+    .delete()
+    .eq('user_id', user.id)
+    .eq('anime_id', String(animeId));
+  if (error) throw error;
+  return true;
+}
 
-  try {
-    // Step 1: Fetch only the anime_ids already in Supabase for this user (minimal egress)
-    const { data: existing, error: fetchError } = await supabase
+export async function removeCloudWatchlistItems(animeIds = []) {
+  const user = await getLocalUser();
+  if (!user || !Array.isArray(animeIds) || animeIds.length === 0) return { removed: 0 };
+  const ids = animeIds.map((id) => String(id)).filter(Boolean);
+  for (let i = 0; i < ids.length; i += 50) {
+    const { error } = await supabase
       .from('watchlist')
-      .select('anime_id')          // ← only 1 column, ~10 bytes per row
-      .eq('user_id', user.id);
+      .delete()
+      .eq('user_id', user.id)
+      .in('anime_id', ids.slice(i, i + 50));
+    if (error) throw error;
+  }
+  return { removed: ids.length };
+}
 
-    if (fetchError) throw fetchError;
+export async function backupLocalDataOnUpdate(
+  watchlist = {},
+  progress = {},
+  favorites = {},
+  { overwriteExisting = true, onlyIds = null } = {}
+) {
+  const user = await getLocalUser();
+  if (!user) return { backed_up: 0, skipped: 0, error: 'Not authenticated' };
+  try {
+    let filterSet = null;
+    if (onlyIds != null) {
+      const iterable = onlyIds instanceof Set ? Array.from(onlyIds) : (Array.isArray(onlyIds) ? onlyIds : []);
+      filterSet = new Set(iterable.map((id) => String(id)).filter(Boolean));
+      if (filterSet.size === 0) return { backed_up: 0, skipped: 0 };
+    }
 
-    const existingIds = new Set((existing || []).map(r => String(r.anime_id)));
+    let existingIds = new Set();
+    if (!overwriteExisting) {
+      const { data: existing, error: fetchError } = await supabase
+        .from('watchlist')
+        .select('anime_id')
+        .eq('user_id', user.id);
+      if (fetchError) throw fetchError;
+      existingIds = new Set((existing || []).map(r => String(r.anime_id)));
+    }
 
-    // Step 2: Build rows for anime that are NOT yet in Supabase
     const rows = [];
     const allLocalIds = new Set([
       ...Object.keys(watchlist),
+      ...Object.keys(favorites),
       ...Object.keys(progress),
     ]);
 
     for (const id of allLocalIds) {
-      if (existingIds.has(String(id))) continue; // already synced — skip
-
-      const wEntry  = watchlist[id];
-      const pEntry  = progress[id];
-      const isFav   = !!favorites[id];
-
+      if (filterSet && !filterSet.has(String(id))) continue;
+      if (!overwriteExisting && existingIds.has(String(id))) continue;
+      const wEntry = watchlist[id];
+      const fEntry = favorites[id] && typeof favorites[id] === 'object' ? favorites[id] : null;
+      const pEntry = progress[id];
+      const meta = (wEntry && wEntry.id ? wEntry : null) || fEntry || pEntry?.anime || null;
+      const itemUpdatedMs = Math.max(
+        Number(wEntry?.updatedAt || wEntry?.addedAt || 0),
+        Number(fEntry?.updatedAt || fEntry?.addedAt || 0),
+        Number(pEntry?.updatedAt || 0),
+      );
       rows.push({
-        user_id:    user.id,
-        anime_id:   String(id),
-        status:     wEntry?.status || 'watching',
-        favorite:   isFav,
+        user_id: user.id,
+        anime_id: String(id),
+        status: wEntry?.status || (pEntry?.episode ? 'Watching' : 'Plan to Watch'),
+        favorite: Boolean(favorites[id]),
         progress: {
-          episode:   pEntry?.episode  ?? null,
+          episode: pEntry?.episode ?? null,
           timestamp: pEntry?.timestamp ?? null,
+          duration: pEntry?.duration ?? null,
+          ...(meta ? {
+            anime: {
+              id: meta.id,
+              idMal: meta.idMal || null,
+              title: {
+                romaji: meta.title?.romaji || meta.title?.english || meta.title?.native || '',
+                english: meta.title?.english || meta.title?.romaji || '',
+              },
+              coverImage: {
+                medium: meta.coverImage?.medium || meta.coverImage?.large || '',
+                large: meta.coverImage?.large || meta.coverImage?.extraLarge || meta.coverImage?.medium || '',
+              },
+              episodes: meta.episodes || null,
+              format: meta.format || null,
+            },
+          } : {}),
         },
-        updated_at: new Date().toISOString(),
+        updated_at: new Date(itemUpdatedMs > 0 ? itemUpdatedMs : Date.now()).toISOString(),
       });
     }
 
-    if (rows.length === 0) {
-      console.log('[Backup] All local data already in Supabase — nothing to upload.');
-      return { backed_up: 0, skipped: existingIds.size };
-    }
-
-    // Step 3: Bulk upsert in chunks of 50 to avoid request size limits
-    const CHUNK = 50;
+    if (rows.length === 0) return { backed_up: 0, skipped: existingIds.size };
     let uploaded = 0;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const chunk = rows.slice(i, i + CHUNK);
-      const { error: upsertError } = await supabase
-        .from('watchlist')
-        .upsert(chunk, { onConflict: 'user_id,anime_id', ignoreDuplicates: true });
-      if (upsertError) {
-        console.warn('[Backup] Chunk upsert error:', upsertError.message);
-      } else {
-        uploaded += chunk.length;
+    for (let i = 0; i < rows.length; i += 50) {
+      const chunk = rows.slice(i, i + 50);
+      let attemptErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { error: upsertError } = await supabase
+          .from('watchlist')
+          .upsert(chunk, {
+            onConflict: 'user_id,anime_id',
+            ignoreDuplicates: !overwriteExisting,
+          });
+        if (!upsertError) {
+          attemptErr = null;
+          break;
+        }
+        attemptErr = upsertError;
+        if (attempt === 0) {
+          await new Promise(r => setTimeout(r, 450));
+        }
       }
+      if (attemptErr) throw attemptErr;
+      uploaded += chunk.length;
     }
-
-    console.log(`[Backup] ✅ Backed up ${uploaded} new entries (${existingIds.size} were already synced)`);
     return { backed_up: uploaded, skipped: existingIds.size };
   } catch (err) {
-    console.warn('[Backup] backupLocalDataOnUpdate failed silently:', err.message);
-    return { backed_up: 0, skipped: 0 };
+    console.warn('[Supabase] Watchlist backup error:', err?.message || err);
+    return { backed_up: 0, skipped: 0, error: err?.message || 'Sync error' };
   }
 }
 
-/**
- * ── User Profile ──
- *
- * EGRESS OPTIMIZATION:
- *   • Separate "lightweight" fetch (settings + nickname only, no recently_viewed)
- *     used on every sync startup — recently_viewed is stored locally, not re-downloaded
- *   • Full fetch (with recently_viewed) only on first install / explicit restore
- */
 export async function fetchUserProfile(userId, { includeRecentlyViewed = false } = {}) {
   const cols = includeRecentlyViewed
     ? 'id, nickname, avatar_url, settings, recently_viewed'
-    : 'id, nickname, avatar_url, settings';          // ← skip recently_viewed blob normally
-
+    : 'id, nickname, avatar_url, settings';
   const { data, error } = await supabase
     .from('user_profiles')
     .select(cols)
@@ -319,40 +404,24 @@ export async function fetchUserProfile(userId, { includeRecentlyViewed = false }
   return data;
 }
 
-async function createUserProfile(userId, nickname, extraFields = {}) {
-  const { error } = await supabase
-    .from('user_profiles')
-    .upsert({ id: userId, nickname, created_at: new Date().toISOString(), ...extraFields });
-  if (error) console.error('[Supabase] Failed to create user profile:', error.message);
-}
-
 export async function updateUserNickname(nickname) {
   const user = await getLocalUser();
   if (!user) return;
   const { error } = await supabase
     .from('user_profiles')
-    .upsert({ id: user.id, nickname, created_at: new Date().toISOString() });
+    .upsert({ id: user.id, nickname, created_at: new Date().toISOString() }, { onConflict: 'id' });
   if (error) throw error;
 }
 
-/**
- * ── Comments ──
- *
- * EGRESS OPTIMIZATION:
- *   • Client-side TTL cache (5 minutes) — popular anime pages won't re-fetch
- *     comments on every navigation back
- *   • Already uses minimal columns (not select('*'))
- */
-const _commentCache = new Map(); // key: `${animeId}:${offset}` → { data, count, ts }
-const COMMENT_TTL_MS = 15 * 60 * 1000; // 15 min — egress-safe; cache invalidated on new comment post
+const _commentCache = new Map();
+const COMMENT_TTL_MS = 15 * 60 * 1000;
 
 export async function fetchCloudComments(animeId, offset = 0) {
   const cacheKey = `${animeId}:${offset}`;
-  const cached   = _commentCache.get(cacheKey);
+  const cached = _commentCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < COMMENT_TTL_MS) {
     return { data: cached.data, count: cached.count };
   }
-
   const PAGE_SIZE = 20;
   const { data, count, error } = await supabase
     .from('comments')
@@ -360,7 +429,6 @@ export async function fetchCloudComments(animeId, offset = 0) {
     .eq('anime_id', String(animeId))
     .order('created_at', { ascending: false })
     .range(offset, offset + PAGE_SIZE - 1);
-
   if (error) throw error;
   const result = { data: data || [], count: count || 0 };
   _commentCache.set(cacheKey, { ...result, ts: Date.now() });
@@ -368,23 +436,21 @@ export async function fetchCloudComments(animeId, offset = 0) {
 }
 
 export function invalidateCommentCache(animeId) {
-  // Clear all cached pages for this anime (called after posting a new comment)
   for (const key of _commentCache.keys()) {
     if (key.startsWith(`${animeId}:`)) _commentCache.delete(key);
   }
 }
 
-// Comments are anime-level discussion (episode 0) or episode-specific
 export async function postCloudComment(animeId, username, content, parentId = null, episode = 0) {
   const user = await getLocalUser();
   const payload = {
-    anime_id:    String(animeId),
-    episode:     Number(episode) || 0, // DB has NOT NULL constraint on episode; 0 = general discussion
-    username:    username || 'Anonymous',
+    anime_id: String(animeId),
+    episode: Number(episode) || 0,
+    username: username || 'Anonymous',
     content,
-    parent_id:   parentId || null,
-    user_id:     user?.id || null,
-    likes:       0,
+    parent_id: parentId || null,
+    user_id: user?.id || null,
+    likes: 0,
     likes_count: 0,
   };
 
@@ -392,11 +458,21 @@ export async function postCloudComment(animeId, username, content, parentId = nu
     .from('comments')
     .insert([payload])
     .select('id, username, content, parent_id, created_at, likes_count, user_id');
-
   if (error) throw error;
   invalidateCommentCache(animeId);
 
-  // If this is a reply to another comment, notify the parent comment's author
+  reportAppEvent({
+    eventType: parentId ? 'reply' : 'comment',
+    title: `${parentId ? 'Reply' : 'Comment'} by ${username || 'User'}`,
+    body: `Anime #${animeId}${episode ? ` Ep ${episode}` : ''}: ${String(content || '').slice(0, 140)}`,
+    actorName: username || 'User',
+    userId: user?.id || null,
+    animeId: String(animeId),
+    episode: Number(episode) || null,
+    dedupKey: `comment:${animeId}:${user?.id || 'anon'}:${String(content || '').slice(0, 24)}`,
+    dedupWindowMs: 15_000,
+  }).catch(() => {});
+
   if (parentId) {
     try {
       const { data: parentComment } = await supabase
@@ -416,52 +492,36 @@ export async function postCloudComment(animeId, username, content, parentId = nu
           is_read: false,
         }]);
       }
-    } catch (notifErr) {
-      console.warn('[Comments] Failed to create reply notification:', notifErr.message);
-    }
+    } catch (_) {}
   }
 
   return data;
 }
 
-/**
- * Toggle like on a comment.
- *
- * Strategy (zero extra READ egress):
- *  - likes_count on the comments row   → shown to all users, already fetched with comment data
- *  - comment_likes table               → records who liked what (tiny writes only, no extra reads)
- *  - localStorage likedComments        → tells current user if THEY already liked (zero egress)
- *
- * isLiking=true  → INSERT into comment_likes + increment likes_count via RPC
- * isLiking=false → DELETE from comment_likes + decrement likes_count via RPC
- */
 export async function toggleCommentLike(commentId, isLiking) {
   const user = await getLocalUser();
-
-  // Stable anonymous device ID — persisted in localStorage so the same device
-  // can't double-like even without an account.
-  let deviceId = localStorage.getItem('aniplay_device_id');
-  if (!deviceId) {
-    deviceId = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
-    localStorage.setItem('aniplay_device_id', deviceId);
-  }
+  const deviceId = await resolveStableDeviceId();
 
   if (isLiking) {
-    // Record the like (ignoreDuplicates = safe to call multiple times)
-    supabase.from('comment_likes').insert([{
-      comment_id: commentId,
-      user_id:    user?.id   || null,
-      device_id:  deviceId,
-    }]).then(() => {}).catch(() => {}); // fire-and-forget
+    let checkQuery = supabase.from('comment_likes').select('id').eq('comment_id', commentId);
+    checkQuery = user?.id
+      ? checkQuery.or(`device_id.eq.${deviceId},user_id.eq.${user.id}`)
+      : checkQuery.eq('device_id', deviceId);
+    const { data: existing } = await checkQuery.limit(1);
+    if (existing && existing.length > 0) return;
 
-    // Notify the comment author that someone liked their comment
+    await supabase.from('comment_likes').insert([{
+      comment_id: commentId,
+      user_id: user?.id || null,
+      device_id: deviceId,
+    }]);
+
     try {
       const { data: targetComment } = await supabase
         .from('comments')
         .select('user_id, content, anime_id')
         .eq('id', commentId)
         .maybeSingle();
-
       if (targetComment?.user_id && targetComment.user_id !== user?.id) {
         const actorName = user?.user_metadata?.username || user?.user_metadata?.name || user?.email?.split('@')[0] || 'Someone';
         await supabase.from('notifications').insert([{
@@ -473,82 +533,113 @@ export async function toggleCommentLike(commentId, isLiking) {
           is_read: false,
         }]);
       }
-    } catch (notifErr) {
-      console.warn('[Comments] Failed to create like notification:', notifErr.message);
-    }
+    } catch (_) {}
 
-    // Atomic increment of likes_count
     const { error } = await supabase.rpc('increment_comment_likes', { comment_id_param: commentId });
     if (error) throw error;
   } else {
-    // Remove the like record — match by device_id OR user_id to cover both anon + logged-in
-    const q = supabase.from('comment_likes').delete().eq('comment_id', commentId);
-    if (user?.id) {
-      q.or(`device_id.eq.${deviceId},user_id.eq.${user.id}`);
-    } else {
-      q.eq('device_id', deviceId);
+    let deleteQuery = supabase.from('comment_likes').delete().eq('comment_id', commentId);
+    deleteQuery = user?.id
+      ? deleteQuery.or(`device_id.eq.${deviceId},user_id.eq.${user.id}`)
+      : deleteQuery.eq('device_id', deviceId);
+    const { data: deletedRows, error: deleteError } = await deleteQuery.select('id');
+    if (deleteError) return;
+    if (deletedRows && deletedRows.length > 0) {
+      const { error } = await supabase.rpc('decrement_comment_likes', { comment_id_param: commentId });
+      if (error) throw error;
     }
-    q.then(() => {}).catch(() => {}); // fire-and-forget
-
-    // Atomic decrement of likes_count (floors at 0)
-    const { error } = await supabase.rpc('decrement_comment_likes', { comment_id_param: commentId });
-    if (error) throw error;
   }
 }
 
-/**
- * ── Profile field updates ──
- * These write small payloads — no optimization needed beyond local user.
- */
+export async function fetchUserLikedCommentIds(commentIds = []) {
+  if (!commentIds || commentIds.length === 0) return new Set();
+  try {
+    const user = await getLocalUser();
+    const deviceId = await resolveStableDeviceId();
+    let query = supabase.from('comment_likes').select('comment_id').in('comment_id', commentIds);
+    if (user?.id && deviceId) query = query.or(`device_id.eq.${deviceId},user_id.eq.${user.id}`);
+    else if (user?.id) query = query.eq('user_id', user.id);
+    else if (deviceId) query = query.eq('device_id', deviceId);
+    else return new Set();
 
-// Throttle gate — write recently_viewed to cloud at most once every 5 minutes.
-// Heavy users browse many anime pages; without this, every page visit triggers a DB write.
+    const { data, error } = await query;
+    if (error || !data) return new Set();
+    return new Set(data.map(d => d.comment_id));
+  } catch (_) {
+    return new Set();
+  }
+}
+
 let _lastRecentlyViewedWrite = 0;
-const RECENTLY_VIEWED_WRITE_INTERVAL = 5 * 60 * 1000; // 5 minutes
-
-export async function updateCloudRecentlyViewed(recentlyViewedArray) {
+export async function updateCloudRecentlyViewed(recentlyViewedArray, force = false) {
   const user = await getLocalUser();
   if (!user) return;
-
-  // Skip write if we wrote less than 5 minutes ago (local state is always current anyway)
   const now = Date.now();
-  if (now - _lastRecentlyViewedWrite < RECENTLY_VIEWED_WRITE_INTERVAL) return;
-  _lastRecentlyViewedWrite = now;
+  if (!force && now - _lastRecentlyViewedWrite < 10 * 1000) return;
 
-  // Store minimal anime stub (id, title, coverImage), episode, and timestamp (~100B per item, ~1.5KB total)
-  const slim = (recentlyViewedArray || []).slice(0, 15).map(item => ({
-    anime: item?.anime ? {
-      id: item.anime.id,
-      title: { romaji: item.anime.title?.romaji || item.anime.title?.english || item.anime.title?.native || '' },
-      coverImage: { medium: item.anime.coverImage?.medium || item.anime.coverImage?.large || '' },
-    } : null,
-    episode: item?.episode || 1,
-    timestamp: item?.timestamp || 0,
-  })).filter(x => x.anime?.id);
+  const slim = (recentlyViewedArray || []).slice(0, 15).map((item) => {
+    const src = item?.anime?.id ? item.anime : (item?.id ? item : null);
+    if (!src?.id) return null;
+    const ep = Number(item?.lastEp || item?.episode || 1);
+    const ts = Number(item?.viewedAt || item?.timestamp || Date.now());
+    return {
+      id: src.id,
+      lastEp: ep,
+      viewedAt: ts,
+      anime: {
+        id: src.id,
+        idMal: src.idMal || null,
+        title: {
+          romaji: src.title?.romaji || src.title?.english || src.title?.native || '',
+          english: src.title?.english || src.title?.romaji || '',
+        },
+        coverImage: {
+          medium: src.coverImage?.medium || src.coverImage?.large || '',
+          large: src.coverImage?.large || src.coverImage?.extraLarge || src.coverImage?.medium || '',
+        },
+      },
+      episode: ep,
+      timestamp: ts,
+    };
+  }).filter(Boolean);
 
   const { error } = await supabase
     .from('user_profiles')
-    .update({ recently_viewed: slim })
-    .eq('id', user.id);
-  if (error) throw error;
+    .upsert({ id: user.id, recently_viewed: slim, created_at: new Date().toISOString() }, { onConflict: 'id' });
+  if (error) {
+    _lastRecentlyViewedWrite = 0;
+    throw error;
+  }
+  _lastRecentlyViewedWrite = now;
 }
 
-// Only these 5 settings keys are synced to Supabase — everything else is local-only.
-// This cuts settings payload from ~800B to ~120B and prevents local-only prefs (volume,
-// subtitle tweaks, etc.) from polluting cross-device sync.
-const CLOUD_SETTINGS_KEYS = ['darkMode', 'accentColor', 'autoplay', 'preferredServer', 'subtitleFontSize'];
+const CLOUD_SETTINGS_KEYS = [
+  'darkMode',
+  'accentColor',
+  'autoPlay',
+  'autoNext',
+  'autoSkipIntro',
+  'autoSkipExplicit',
+  'defaultQuality',
+  'preferredServer',
+  'dataSaver',
+  'downloadQuality',
+  'subtitleFontSize',
+  'subtitleColor',
+  'subtitleBgOpacity',
+  'subtitlePosition',
+  'skipTimeSec',
+];
 
 export async function updateCloudSettings(settingsObj) {
   const user = await getLocalUser();
   if (!user) return;
-  // Build a slim object with only the 5 synced keys + updatedAt timestamp
   const slim = {};
   CLOUD_SETTINGS_KEYS.forEach(k => { if (settingsObj[k] !== undefined) slim[k] = settingsObj[k]; });
   slim.updatedAt = settingsObj.updatedAt || Date.now();
   const { error } = await supabase
     .from('user_profiles')
-    .update({ settings: slim })
-    .eq('id', user.id);
+    .upsert({ id: user.id, settings: slim, created_at: new Date().toISOString() }, { onConflict: 'id' });
   if (error) throw error;
 }
 
@@ -557,27 +648,6 @@ export async function saveAvatarToProfile(avatarValue) {
   if (!user) return;
   const { error } = await supabase
     .from('user_profiles')
-    .update({ avatar_url: avatarValue })
-    .eq('id', user.id);
+    .upsert({ id: user.id, avatar_url: avatarValue, created_at: new Date().toISOString() }, { onConflict: 'id' });
   if (error) throw error;
-}
-
-/**
- * ── Notifications ──
- */
-export async function createNotification({ targetUserId, actorName, type, commentPreview, animeId }) {
-  if (!targetUserId) return;
-  try {
-    await supabase.from('notifications').insert([{
-      user_id:         targetUserId,
-      actor_name:      actorName || 'Someone',
-      type:            type || 'like',
-      comment_preview: commentPreview || null,
-      anime_id:        animeId || null,
-      read:            false,
-      created_at:      new Date().toISOString()
-    }]);
-  } catch (_) {
-    // Silently ignore — notifications table may not exist yet
-  }
 }

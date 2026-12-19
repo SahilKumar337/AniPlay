@@ -1,325 +1,233 @@
-import { Capacitor } from '@capacitor/core';
-import { LocalNotifications } from '@capacitor/local-notifications';
-import { PushNotifications } from '@capacitor/push-notifications';
-import { Preferences } from '@capacitor/preferences';
-import { supabase } from './supabase';
+import { getTitle } from './anilist.js';
 
-const IS_NATIVE = Capacitor.isNativePlatform();
+const NOTIF_STORAGE_KEY = 'aniplay_notifications_v1';
+const WELCOME_SEEDED_KEY = 'aniplay_welcome_seeded_v1';
+const REMINDERS_STORAGE_KEY = 'aniplay_airing_reminders_v1';
 
-/**
- * ── Channel Initialization (Android 8.0+) ────────────────────────────────
- */
-export async function setupNotificationChannels() {
-  if (!IS_NATIVE) return;
+const subscribers = new Set();
+const unreadSubscribers = new Set();
+const reminderSubscribers = new Set();
+
+let _notifsCache = null;
+let _remindersCache = null;
+
+function readJson(key, fallback) {
+  if (key === NOTIF_STORAGE_KEY && _notifsCache !== null) return _notifsCache;
+  if (key === REMINDERS_STORAGE_KEY && _remindersCache !== null) return _remindersCache;
   try {
-    await LocalNotifications.createChannel({
-      id: 'aniplay_alerts',
-      name: 'AniPlay Alerts',
-      description: 'Episode release alerts and community updates',
-      importance: 5, // High
-      visibility: 1, // Public on lockscreen
-      vibration: true,
-      lights: true,
-      lightColor: '#7C3AED',
-    });
-    console.log('[NativeNotifications] Channel verified: aniplay_alerts');
-  } catch (e) {
-    console.warn('[NativeNotifications] Channel setup warning:', e.message);
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : fallback;
+    if (key === NOTIF_STORAGE_KEY && Array.isArray(parsed)) _notifsCache = parsed;
+    if (key === REMINDERS_STORAGE_KEY && parsed && typeof parsed === 'object') _remindersCache = parsed;
+    return parsed;
+  } catch {
+    return fallback;
   }
 }
 
-/**
- * ── Save Notification to LocalStorage for In-App Display (0 Supabase Egress) ──
- */
-export async function saveNotificationInApp({ title, body, animeId, episode, type = 'episode', actorName = 'AniPlay', airingAtMs }) {
-  const animeIdStr = animeId ? String(animeId) : null;
-  const notifObj = {
-    id: `notif_${animeIdStr || 'gen'}_${episode || Date.now()}_${Math.floor(Math.random() * 10000)}`,
-    actor_name: actorName || 'AniPlay',
-    type: type || 'episode',
-    comment_preview: body || (episode ? `Episode ${episode} is now available to watch!` : title || 'New update available'),
-    anime_id: animeIdStr,
-    is_read: false,
-    created_at: airingAtMs ? new Date(airingAtMs).toISOString() : new Date().toISOString(),
-  };
-
-  // Saved in LocalStorage (0 Supabase DB storage & 0 Egress)
+function writeJson(key, value) {
+  if (key === NOTIF_STORAGE_KEY) _notifsCache = value;
+  if (key === REMINDERS_STORAGE_KEY) _remindersCache = value;
   try {
-    const raw = localStorage.getItem('aniplay_local_notifications') || '[]';
-    const list = JSON.parse(raw);
-    const exists = list.some(n =>
-      (animeIdStr && n.anime_id === animeIdStr && n.comment_preview === notifObj.comment_preview) ||
-      (n.id === notifObj.id)
-    );
-    if (!exists) {
-      list.unshift(notifObj);
-      localStorage.setItem('aniplay_local_notifications', JSON.stringify(list.slice(0, 50)));
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('aniplay_unread_notifications_updated'));
-      }
-    }
+    localStorage.setItem(key, JSON.stringify(value));
   } catch (_) {}
 }
 
-export const saveEpisodeNotificationInApp = saveNotificationInApp;
-
-/**
- * ── Show Native System Status Bar Banner ──────────────────────────────────
- */
-export async function triggerNativeBanner({ title, body, animeId, episode, extraData = {} }) {
-  if (!title || !body) return;
-
-  // Always save in-app notification first so the Notifications page is updated
-  saveNotificationInApp({
-    title,
-    body,
-    animeId,
-    episode,
-    type: extraData?.type || (episode ? 'episode' : 'system'),
-    actorName: extraData?.actor_name || extraData?.actorName || 'AniPlay'
-  }).catch(() => {});
-
-  if (!IS_NATIVE) {
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try {
-        new Notification(title, { body, icon: '/icon.png' });
-      } catch (_) {}
-    }
-    return;
-  }
-
+function seedWelcomeNotificationIfNeeded() {
+  const existing = readJson(NOTIF_STORAGE_KEY, null);
+  if (Array.isArray(existing)) return existing;
   try {
-    const id = Math.floor(Math.random() * 2147483647);
-    await LocalNotifications.schedule({
-      notifications: [
-        {
-          title,
-          body,
-          id,
-          schedule: { at: new Date(Date.now() + 100) },
-          channelId: 'aniplay_alerts',
-          smallIcon: 'ic_stat_name',
-          iconColor: '#7C3AED',
-          extra: {
-            animeId: animeId ? String(animeId) : null,
-            episode: episode ? Number(episode) : null,
-            ...extraData,
-          },
-        },
-      ],
-    });
-  } catch (e) {
-    console.warn('[NativeNotifications] Trigger banner error:', e.message);
-  }
+    if (localStorage.getItem(WELCOME_SEEDED_KEY) === '1') {
+      return [];
+    }
+    localStorage.setItem(WELCOME_SEEDED_KEY, '1');
+  } catch (_) {}
+  const seeded = [
+    {
+      id: 'welcome_v2',
+      type: 'system',
+      title: 'Welcome to AniPlay',
+      body: 'Synced watchlist, hardware video controls, 14-day airing schedule, and offline downloads are ready.',
+      timestamp: Date.now(),
+      read: false,
+    },
+  ];
+  writeJson(NOTIF_STORAGE_KEY, seeded);
+  return seeded;
 }
 
-/**
- * ── Safe FCM Push Token Registration & Listener setup ────────────────────
- */
-export async function initPushNotifications(userId, navigateCallback) {
-  if (!IS_NATIVE) return;
+function notifyAll() {
+  const list = getNotifications();
+  const unread = list.filter(n => !n.read).length;
+  subscribers.forEach(cb => {
+    try { cb(list); } catch (_) {}
+  });
+  unreadSubscribers.forEach(cb => {
+    try { cb(unread); } catch (_) {}
+  });
+}
 
-  try {
-    await setupNotificationChannels();
+export function getNotifications() {
+  return seedWelcomeNotificationIfNeeded();
+}
 
-    const handleTap = (extra) => {
-      if (!navigateCallback || !extra) return;
-      const animeId = extra.animeId || extra.anime_id;
-      if (animeId && extra.episode) {
-        navigateCallback(`/watch/${animeId}/${extra.episode}`);
-      } else if (animeId) {
-        navigateCallback(`/anime/${animeId}`);
-      } else if (extra.type === 'reply' || extra.type === 'like' || extra.target_user_id) {
-        navigateCallback('/notifications');
-      }
-    };
+export function getUnreadCount() {
+  return getNotifications().filter(n => !n.read).length;
+}
 
+export function subscribeUnreadCount(cb) {
+  unreadSubscribers.add(cb);
+  try { cb(getUnreadCount()); } catch (_) {}
+  return () => unreadSubscribers.delete(cb);
+}
+
+export function subscribeNotifications(cb) {
+  subscribers.add(cb);
+  try { cb(getNotifications()); } catch (_) {}
+  return () => subscribers.delete(cb);
+}
+
+export function addNotification(item) {
+  const list = getNotifications();
+  const entry = {
+    id: item.id || `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: item.type || 'airing',
+    title: item.title || 'AniPlay Update',
+    body: item.body || '',
+    animeId: item.animeId || null,
+    anime: item.anime || null,
+    timestamp: item.timestamp || Date.now(),
+    read: false,
+  };
+  const next = [entry, ...list.filter(n => n.id !== entry.id)].slice(0, 60);
+  writeJson(NOTIF_STORAGE_KEY, next);
+  notifyAll();
+  return entry;
+}
+
+export function markAsRead(id) {
+  const list = getNotifications();
+  const next = list.map(n => (n.id === id ? { ...n, read: true } : n));
+  writeJson(NOTIF_STORAGE_KEY, next);
+  notifyAll();
+}
+
+export const markNotificationRead = markAsRead;
+
+export function markAllAsRead() {
+  const list = getNotifications();
+  const next = list.map(n => ({ ...n, read: true }));
+  writeJson(NOTIF_STORAGE_KEY, next);
+  notifyAll();
+}
+
+export const markAllNotificationsRead = markAllAsRead;
+
+export function clearNotifications() {
+  writeJson(NOTIF_STORAGE_KEY, []);
+  notifyAll();
+}
+
+export const clearAllNotifications = clearNotifications;
+
+// ── Airing Reminders ──────────────────────────────────────────────────────────
+
+export function getReminders() {
+  const map = readJson(REMINDERS_STORAGE_KEY, {});
+  return (map && typeof map === 'object') ? map : {};
+}
+
+export function isReminderSet(animeId) {
+  if (!animeId) return false;
+  const map = getReminders();
+  return Boolean(map[String(animeId)]);
+}
+
+export const isNotificationSubscribed = isReminderSet;
+
+function notifyReminders() {
+  const map = getReminders();
+  reminderSubscribers.forEach((cb) => {
     try {
-      await LocalNotifications.removeAllListeners();
-    } catch (_) {}
+      cb(map);
+    } catch {}
+  });
+}
 
-    try {
-      LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
-        handleTap(action?.notification?.extra);
+export function subscribeReminders(cb) {
+  reminderSubscribers.add(cb);
+  return () => reminderSubscribers.delete(cb);
+}
+
+export function toggleReminder(anime, episode = null, airingAt = null) {
+  if (!anime?.id) return false;
+  const id = String(anime.id);
+  const map = getReminders();
+  const exists = Boolean(map[id]);
+
+  if (exists) {
+    delete map[id];
+    writeJson(REMINDERS_STORAGE_KEY, map);
+    notifyReminders();
+    return false;
+  }
+
+  const nextEp = episode || anime.nextAiringEpisode?.episode || ((anime.episodes || 0) + 1);
+  const nextAir = airingAt || anime.nextAiringEpisode?.airingAt || null;
+  map[id] = {
+    id: anime.id,
+    title: getTitle(anime),
+    coverImage: anime.coverImage,
+    episode: nextEp,
+    airingAt: nextAir,
+    addedAt: Date.now(),
+  };
+  writeJson(REMINDERS_STORAGE_KEY, map);
+
+  addNotification({
+    id: `rem_${id}_${nextEp}`,
+    type: 'reminder',
+    title: `Reminder enabled · ${getTitle(anime)}`,
+    body: nextAir
+      ? `You'll be notified when Episode ${nextEp} airs.`
+      : `Subscribed to new episode alerts for ${getTitle(anime)}.`,
+    animeId: anime.id,
+    anime,
+  });
+  notifyReminders();
+
+  return true;
+}
+
+export const toggleAnimeNotification = (anime) => toggleReminder(anime);
+
+export function checkAiringReminders() {
+  const map = getReminders();
+  const nowSec = Math.floor(Date.now() / 1000);
+  let updated = false;
+  Object.keys(map).forEach(id => {
+    const r = map[id];
+    if (r?.airingAt && r.airingAt <= nowSec && !r.notified) {
+      r.notified = true;
+      updated = true;
+      addNotification({
+        id: `aired_${id}_${r.episode}`,
+        type: 'airing',
+        title: `${r.title} · Ep ${r.episode} Aired!`,
+        body: `Episode ${r.episode} is now available to watch.`,
+        animeId: r.id,
       });
-    } catch (_) {}
-  } catch (e) {
-    console.warn('[LocalNotifications] Setup warning:', e.message);
-  }
-
-  try {
-    let perm = await PushNotifications.checkPermissions();
-    if (perm?.receive !== 'granted') {
-      perm = await PushNotifications.requestPermissions();
     }
-
-    if (perm?.receive === 'granted') {
-      try {
-        // If we have a cached FCM token and a user is logged in, sync it immediately
-        const cachedToken = localStorage.getItem('aniplay_fcm_token');
-        if (userId && cachedToken) {
-          supabase
-            .from('user_profiles')
-            .update({ fcm_token: cachedToken })
-            .eq('id', userId)
-            .catch(() => {});
-        }
-
-        try {
-          await PushNotifications.removeAllListeners();
-        } catch (_) {}
-
-        PushNotifications.addListener('registration', async (token) => {
-          if (token?.value) {
-            localStorage.setItem('aniplay_fcm_token', token.value);
-            if (userId) {
-              try {
-                await supabase
-                  .from('user_profiles')
-                  .update({ fcm_token: token.value })
-                  .eq('id', userId);
-              } catch (_) {}
-            }
-          }
-        });
-
-        PushNotifications.addListener('registrationError', (err) => {
-          console.warn('[PushNotifications] Registration error:', err);
-        });
-
-        PushNotifications.addListener('pushNotificationReceived', (notification) => {
-          console.log('[PushNotifications] Received in foreground:', notification);
-          triggerNativeBanner({
-            title: notification?.title || 'AniPlay Notification',
-            body: notification?.body || '',
-            animeId: notification?.data?.animeId || notification?.data?.anime_id,
-            episode: notification?.data?.episode,
-            extraData: notification?.data,
-          });
-        });
-
-        PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
-          console.log('[PushNotifications] Action performed:', action);
-          if (navigateCallback && action?.notification?.data) {
-            const extra = action.notification.data;
-            const animeId = extra.animeId || extra.anime_id;
-            if (animeId && extra.episode) navigateCallback(`/watch/${animeId}/${extra.episode}`);
-            else if (animeId) navigateCallback(`/anime/${animeId}`);
-            else navigateCallback('/notifications');
-          }
-        });
-
-        await PushNotifications.register();
-      } catch (fcmErr) {
-        console.warn('[PushNotifications] Listener warning:', fcmErr.message);
-      }
-    }
-  } catch (e) {
-    console.warn('[PushNotifications] FCM setup skipped safely:', e.message);
-  }
+  });
+  if (updated) writeJson(REMINDERS_STORAGE_KEY, map);
 }
 
-/**
- * ── Pre-Schedule Native Android Alarms & Trigger Episode Release Banners ──
- * Deduplicated: Never schedules or pops duplicate banners for the same episode.
- */
-export async function checkAndTriggerEpisodeAlerts(airingList = [], watchlist = {}, progress = {}) {
-  if (!Array.isArray(airingList) || airingList.length === 0) return;
-
-  const watchedIds = new Set(Object.keys(watchlist || {}));
-  const now = Date.now();
-
-  let pendingIds = new Set();
-  if (IS_NATIVE) {
-    try {
-      const pending = await LocalNotifications.getPending();
-      pendingIds = new Set(pending.notifications.map(n => n.id));
-    } catch (_) {}
-  }
-
-  for (const item of airingList) {
-    const anime = item.media || item;
-    if (!anime?.id) continue;
-
-    const animeIdStr = String(anime.id);
-    if (!watchedIds.has(animeIdStr)) continue;
-
-    const nextEp = anime.nextAiringEpisode || (item.airingAt ? { airingAt: item.airingAt, episode: item.episode } : null);
-    if (!nextEp || !nextEp.airingAt || !nextEp.episode) continue;
-
-    // SKIP if user has ALREADY WATCHED this episode or beyond
-    const userWatchedEp = progress?.[animeIdStr]?.episode || progress?.[anime.id]?.episode || 0;
-    if (userWatchedEp >= Number(nextEp.episode)) {
-      continue;
-    }
-
-    const airTimeMs = nextEp.airingAt * 1000;
-    const diffMs = airTimeMs - now;
-    const title = anime.title?.romaji || anime.title?.english || anime.title?.native || 'Anime';
-    const notifId = (Number(anime.id) * 1000 + Number(nextEp.episode)) % 2147483647;
-
-    const scheduledKey = `scheduled_ep_${anime.id}_${nextEp.episode}`;
-    const notifiedKey  = `notified_ep_${anime.id}_${nextEp.episode}`;
-
-    // Use Capacitor Preferences instead of volatile localStorage
-    const [hasScheduled, hasNotified] = await Promise.all([
-      Preferences.get({ key: scheduledKey }),
-      Preferences.get({ key: notifiedKey })
-    ]);
-
-    // CASE 1: Episode is in the future (Pre-schedule Native Android OS Alarm in advance)
-    if (diffMs > 0 && diffMs < 7 * 24 * 3600 * 1000) {
-      if (!hasScheduled.value && !hasNotified.value && !pendingIds.has(notifId)) {
-        await Preferences.set({ key: scheduledKey, value: 'true' });
-        await Preferences.set({ key: notifiedKey, value: 'true' });
-
-        if (IS_NATIVE) {
-          try {
-            await LocalNotifications.schedule({
-              notifications: [
-                {
-                  title: `🎬 New Episode Released!`,
-                  body: `Episode ${nextEp.episode} of ${title} is now available to watch!`,
-                  id: notifId,
-                  schedule: { at: new Date(airTimeMs), allowWhileIdle: true },
-                  channelId: 'aniplay_alerts',
-                  smallIcon: 'ic_stat_name',
-                  iconColor: '#7C3AED',
-                  extra: {
-                    animeId: String(anime.id),
-                    episode: Number(nextEp.episode),
-                  },
-                },
-              ],
-            });
-            console.log(`[NativeNotifications] Scheduled future alarm for ${title} Ep ${nextEp.episode} at ${new Date(airTimeMs).toLocaleTimeString()}`);
-          } catch (e) {
-            console.warn('[NativeNotifications] Pre-schedule error:', e.message);
-          }
-        }
-
-        saveNotificationInApp({
-          title: `🎬 New Episode Released!`,
-          body: `Episode ${nextEp.episode} of ${title} is now available to watch!`,
-          animeId: anime.id,
-          episode: nextEp.episode,
-          airingAtMs: airTimeMs
-        }).catch(() => {});
-      }
-    }
-
-    // CASE 2: Episode aired very recently (within last 2 hours only) and wasn't notified/scheduled yet
-    else if (diffMs <= 0 && diffMs > -2 * 3600 * 1000) {
-      if (!hasNotified.value && !hasScheduled.value) {
-        await Preferences.set({ key: notifiedKey, value: 'true' });
-        await Preferences.set({ key: scheduledKey, value: 'true' });
-        triggerNativeBanner({
-          title: `🎬 New Episode Released!`,
-          body: `Episode ${nextEp.episode} of ${title} is now available to watch!`,
-          animeId: anime.id,
-          episode: nextEp.episode,
-        });
-      }
-    }
-  }
+export async function initNotifications() {
+  // Refresh memory caches after AsyncStorage hydration completes
+  _notifsCache = null;
+  _remindersCache = null;
+  seedWelcomeNotificationIfNeeded();
+  checkAiringReminders();
+  notifyAll();
+  notifyReminders();
 }

@@ -1,418 +1,288 @@
-import { registerPlugin, Capacitor } from '@capacitor/core';
+import { DeviceEventEmitter } from 'react-native';
+import { getAniPlayNative } from './nativeHttp.js';
+import { getTitle } from '../api/anilist.js';
 
-const isNative = Capacitor.isNativePlatform();
-const OfflineDownloader = isNative ? registerPlugin('OfflineDownloader') : null;
-
-/**
- * Build the expected MP4 filename that Java saves the download as.
- * Must match the Java pattern: "<safe title> - Ep <episode> (<TRACK>).mp4"
- */
-export function getEpisodeFilename(animeTitle, episode, track = 'sub') {
-  const safe = (animeTitle || 'Anime').replace(/[\\\/:*?"<>|]/g, '_');
-  return `${safe} - Ep ${episode} (${track.toUpperCase()}).mp4`;
-}
-
-// ── Ultra-lean localStorage persistence ───────────────────────────────────────────────────────
-// Each saved entry is only ~200 bytes of JSON (5 short fields, no binary data).
-// 500 downloads = ~100KB — well within localStorage's 5MB limit on all Android WebViews.
-// Status/progress/error are NOT stored (those reset on each session anyway).
-const DL_META_KEY = 'aniplay_dlmeta';
-const DL_META_MAX = 500; // cap at 500 entries to prevent unbounded growth
-
-function _metaLoad() {
-  try {
-    const raw = localStorage.getItem(DL_META_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch { return []; }
-}
-
-function _metaSave(list) {
-  try {
-    // Keep only the most recent DL_META_MAX entries
-    const trimmed = list.slice(-DL_META_MAX);
-    localStorage.setItem(DL_META_KEY, JSON.stringify(trimmed));
-  } catch (e) {
-    console.warn('[DownloadManager] localStorage write failed:', e.message);
-  }
-}
-
-function _metaAdd(animeId, animeTitle, cover, episode, track, streamUrl = '', referer = '', subtitles = []) {
-  const id = `${animeId}_${episode}_${track}`;
-  const list = _metaLoad().filter(x => x.id !== id); // remove old entry for same episode
-  list.push({
-    id,
-    t: animeTitle,
-    c: cover,
-    e: String(episode),
-    k: track,
-    u: streamUrl || '',
-    r: referer || '',
-    s: Array.isArray(subtitles) ? subtitles : []
-  });
-  _metaSave(list);
-}
-
-function _metaRemove(taskId) {
-  const list = _metaLoad().filter(x => x.id !== taskId);
-  _metaSave(list);
-}
+const STORAGE_KEY = 'aniplay_downloads_v2';
 
 class DownloadManager {
   constructor() {
-    this.listeners      = new Set();
-    this.activeProgress = {};
-    this.completedList  = [];
-    this.pendingMeta    = {}; // taskId → { animeId, animeTitle, cover, episode, track }
-    this.cancelledTasks = new Set();
+    this.downloads = this._load();
+    this.listeners = new Set();
+    this._activeCallbacks = new Map();
+    this._nativeSub = null;
+    this._lastSavedProgress = new Map();
+    this._attachNativeListener();
+  }
 
-    // ── Restore persisted metadata from previous sessions ──
+  reloadFromStorage() {
+    const hydrated = this._load();
+    // Preserve any active tasks started in the current session
+    const merged = { ...hydrated };
+    Object.entries(this.downloads || {}).forEach(([k, v]) => {
+      if (v && (v.status === 'downloading' || !merged[k])) {
+        merged[k] = v;
+      }
+    });
+    this.downloads = merged;
+    this._emit(null);
+    return this.downloads;
+  }
+
+  _load() {
     try {
-      const saved = _metaLoad();
-      for (const m of saved) {
-        this.completedList.push({
-          taskId:    m.id,
-          status:    'completed',
-          progress:  100,
-          error:     null,
-          remuxError: null,
-          animeId:    m.id.split('_')[0],
-          animeTitle: m.t || 'Anime',
-          cover:      m.c || '',
-          episode:    m.e || m.id.split('_')[1],
-          track:      m.k || m.id.split('_')[2] || 'sub',
-          streamUrl:  m.u || '',
-          referer:    m.r || '',
-          subtitles:  m.s || []
-        });
-      }
-    } catch (e) {
-      console.warn('[DownloadManager] Failed to restore persisted metadata:', e);
-    }
-
-    if (isNative && OfflineDownloader) {
-      try {
-        OfflineDownloader.addListener('downloadProgress', (data) => {
-          const { taskId, progress, status, error, remuxError } = data;
-          if (taskId) {
-            // If the user cancelled or deleted this task, ignore any late progress events from Java
-            if (this.cancelledTasks.has(taskId) || status === 'cancelled' || status === 'deleted') {
-              delete this.activeProgress[taskId];
-              delete this.pendingMeta[taskId];
-              this.completedList = this.completedList.filter(x => x.taskId !== taskId);
-              this.notify({ taskId, status: 'deleted', progress: 0 });
-              return;
-            }
-
-            const meta = this.pendingMeta[taskId] || {};
-            if (status === 'completed' || status === 'error' || status === 'failed') {
-              delete this.activeProgress[taskId];
-              this.completedList = this.completedList.filter(x => x.taskId !== taskId);
-              this.completedList.unshift({
-                taskId,
-                status: status === 'failed' ? 'error' : status,
-                progress: status === 'completed' ? 100 : 0,
-                error:       error      || null,
-                remuxError:  remuxError || null,
-                animeId:    meta.animeId    || taskId.split('_')[0],
-                animeTitle: meta.animeTitle || 'Anime',
-                cover:      meta.cover      || '',
-                episode:    meta.episode    || taskId.split('_')[1],
-                track:      meta.track      || taskId.split('_')[2] || 'sub',
-              });
-              // ─ Persist to localStorage (only on success, ~200 bytes per entry) ─
-              if (status === 'completed' && (meta.animeId || taskId.split('_')[0])) {
-                _metaAdd(
-                  meta.animeId || taskId.split('_')[0],
-                  meta.animeTitle || 'Anime',
-                  meta.cover || '',
-                  meta.episode || taskId.split('_')[1],
-                  meta.track || taskId.split('_')[2] || 'sub'
-                );
-              }
-              delete this.pendingMeta[taskId];
-            } else {
-              this.activeProgress[taskId] = progress;
-            }
-            this.notify(data);
-          }
-        });
-      } catch (e) {
-        console.warn('[DownloadManager] Plugin listeners not supported in current environment:', e);
-      }
-    }
-  }
-
-  addListener(callback) {
-    this.listeners.add(callback);
-    return () => this.removeListener(callback);
-  }
-
-  removeListener(callback) {
-    this.listeners.delete(callback);
-  }
-
-  subscribe(callback) {
-    return this.addListener(callback);
-  }
-
-  notify(data) {
-    for (const listener of this.listeners) {
-      try {
-        listener(data);
-      } catch (e) {
-        console.error('[DownloadManager] Listener error:', e);
-      }
-    }
-  }
-
-  // Request native download of an episode
-  async downloadEpisode(anime, episode, srvUrl, referer = '', track = 'sub', subtitles = [], isHls = false, playlistContent = '') {
-    const animeId    = String(anime.id || '0');
-    const animeTitle = anime.title?.english || anime.title?.romaji || anime.title?.userPreferred || anime.title?.native || (typeof anime.title === 'string' ? anime.title : 'Anime');
-    const cover      = anime.coverImage?.large || anime.coverImage?.medium || anime.image || '';
-    const taskId     = `${animeId}_${episode}_${track}`;
-
-    if (!isNative || !OfflineDownloader) {
-      // WEB DOWNLOAD: Persist stream metadata for instant playback in Download Center
-      let progress = 0;
-      this.activeProgress[taskId] = 0;
-      this.pendingMeta[taskId] = { animeId, animeTitle, cover, episode: String(episode), track, streamUrl: srvUrl, referer, subtitles };
-      this.notify({ taskId, progress: 0, status: 'downloading' });
-      
-      // If direct MP4 file, trigger real browser download
-      if (typeof window !== 'undefined' && srvUrl && srvUrl.includes('.mp4')) {
-        try {
-          const a = document.createElement('a');
-          a.href = srvUrl;
-          a.download = getEpisodeFilename(animeTitle, episode, track);
-          a.target = '_blank';
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-        } catch (_) {}
-      }
-
-      const interval = setInterval(() => {
-        progress += 25;
-        if (progress >= 100) {
-          clearInterval(interval);
-          delete this.activeProgress[taskId];
-          this.completedList = this.completedList.filter(x => x.taskId !== taskId);
-          this.completedList.unshift({
-            taskId, status: 'completed', progress: 100,
-            animeId, animeTitle, cover, episode: String(episode), track,
-            streamUrl: srvUrl, referer, subtitles
-          });
-          _metaAdd(animeId, animeTitle, cover, episode, track, srvUrl, referer, subtitles);
-          this.notify({ taskId, progress: 100, status: 'completed' });
-        } else {
-          this.activeProgress[taskId] = progress;
-          this.notify({ taskId, progress, status: 'downloading' });
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      // Convert stale 'downloading' states left over from force-kill into 'error'
+      Object.values(parsed).forEach(d => {
+        if (d && d.status === 'downloading') {
+          d.status = 'error';
+          d.error = 'Interrupted by app restart';
         }
-      }, 250);
-      
-      return { status: 'started' };
+      });
+      return parsed;
+    } catch {
+      return {};
     }
+  }
 
-    if (!anime || !episode || !srvUrl) {
-      throw new Error('anime, episode, and srvUrl are required');
-    }
+  _save() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.downloads));
+    } catch (_) {}
+  }
 
-    // Store metadata NOW so DownloadPage immediately has access
-    this.cancelledTasks.delete(taskId);
-    this.pendingMeta[taskId] = { animeId, animeTitle, cover, episode: String(episode), track };
-    this.activeProgress[taskId] = 0;
-    this.notify({ taskId, progress: 0, status: 'downloading' });
-
-    return OfflineDownloader.downloadEpisode({
-      animeId,
-      animeTitle,
-      episode: String(episode),
-      url: srvUrl,
-      referer,
-      cover,
-      track,
-      subtitles,
-      isHls,
-      playlistContent: playlistContent || ''
+  _emit(payload = null) {
+    this.listeners.forEach(cb => {
+      try { cb(payload); } catch (_) {}
     });
   }
 
-  // Alias for starting downloads using an options object
-  async startDownload({ anime, episode, streamUrl, referer = '', track = 'sub', audioTrack, subtitles = [], isHls = true, playlistContent = '', onProgress }) {
-    const finalTrack = audioTrack || track || 'sub';
-    const taskId = `${anime?.id}_${episode}_${finalTrack}`;
-    if (onProgress) {
-      const unsub = this.addListener((data) => {
-        if (data.taskId === taskId) {
-          onProgress(data.progress || 0, data.status);
-          if (data.status === 'completed' || data.status === 'error' || data.status === 'failed') {
-            unsub();
+  _attachNativeListener() {
+    if (this._nativeSub) return;
+    this._nativeSub = DeviceEventEmitter.addListener('downloadProgress', (evt) => {
+      if (!evt?.taskId) return;
+      const item = this.downloads[evt.taskId];
+      if (!item) return;
+
+      item.progress = Number(evt.progress ?? item.progress ?? 0);
+      item.status = evt.status || item.status;
+      if (evt.downloadedBytes) item.downloadedBytes = evt.downloadedBytes;
+      if (evt.totalBytes) item.totalBytes = evt.totalBytes;
+      if (evt.filePath) item.filePath = evt.filePath;
+      if (evt.subtitlePath) item.subtitlePath = evt.subtitlePath;
+      if (evt.publicSubtitlePath) item.publicSubtitlePath = evt.publicSubtitlePath;
+      if (evt.subtitlePathsJson && typeof evt.subtitlePathsJson === 'string') {
+        try {
+          const parsedPaths = JSON.parse(evt.subtitlePathsJson);
+          if (Array.isArray(parsedPaths) && Array.isArray(item.subtitles)) {
+            const nextSubs = item.subtitles.map((s) => (s ? { ...s } : s));
+            parsedPaths.forEach((p) => {
+              if (p && Number.isInteger(p.idx) && nextSubs[p.idx] && p.localPath) {
+                nextSubs[p.idx].localPath = p.localPath;
+              }
+            });
+            item.subtitles = nextSubs;
           }
+        } catch (_) {}
+      }
+      if (evt.error) item.error = evt.error;
+
+      if (item.status === 'completed' || item.status === 'error' || item.status === 'cancelled') {
+        this._lastSavedProgress.delete(evt.taskId);
+        if (item.status === 'cancelled') {
+          delete this.downloads[evt.taskId];
         }
-      });
-    }
-    return this.downloadEpisode(anime, episode, streamUrl, referer, finalTrack, subtitles, isHls, playlistContent);
+        this._save();
+        const cb = this._activeCallbacks.get(evt.taskId);
+        if (cb) {
+          cb(item.progress, item.status, item);
+          this._activeCallbacks.delete(evt.taskId);
+        }
+        this._emit(item);
+      } else {
+        const lastPct = this._lastSavedProgress.get(evt.taskId) ?? -10;
+        if (item.progress - lastPct >= 10) {
+          this._lastSavedProgress.set(evt.taskId, item.progress);
+          this._save();
+        }
+        const cb = this._activeCallbacks.get(evt.taskId);
+        if (cb) cb(item.progress, 'downloading', item);
+        this._emit(item);
+      }
+    });
   }
 
-  // Get list of completed session downloads & active downloading items
+  resolvePlayableUri(filePath) {
+    if (!filePath || typeof filePath !== 'string') return null;
+    if (
+      filePath.startsWith('content://') ||
+      filePath.startsWith('file://') ||
+      filePath.startsWith('http://') ||
+      filePath.startsWith('https://')
+    ) {
+      return filePath;
+    }
+    return `file://${filePath}`;
+  }
+
+  subscribe(cb) {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+
   getDownloadsList() {
-    const list = [];
-    const seenTasks = new Set();
-    
-    // 1. Add active downloading items first
-    for (const [taskId, progress] of Object.entries(this.activeProgress)) {
-      const meta  = this.pendingMeta[taskId] || {};
-      const parts = taskId.split('_');
-      seenTasks.add(taskId);
-      list.push({
-        taskId,
-        animeId:    meta.animeId    || parts[0],
-        animeTitle: meta.animeTitle || 'Anime',
-        cover:      meta.cover      || '',
-        episode:    meta.episode    || parts[1],
-        track:      meta.track      || parts[2] || 'sub',
-        status:     'downloading',
-        progress,
-        streamUrl:  meta.streamUrl  || '',
-        referer:    meta.referer    || '',
-        subtitles:  meta.subtitles  || [],
-        timestamp:  Date.now()
+    return Object.values(this.downloads).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }
+
+  getDownload(animeId, episode, track = 'sub') {
+    return this.downloads[`${animeId}_${episode}_${track}`] || null;
+  }
+
+  isDownloaded(animeId, episode, track = 'sub') {
+    const d = this.getDownload(animeId, episode, track);
+    return d?.status === 'completed' && Boolean(d.filePath);
+  }
+
+  getDownloadedEpisode(animeId, episode, track = null) {
+    if (track) {
+      const d = this.getDownload(animeId, episode, track);
+      if (d?.status === 'completed' && d.filePath) return d;
+    }
+    const sub = this.getDownload(animeId, episode, 'sub');
+    if (sub?.status === 'completed' && sub.filePath) return sub;
+    const dub = this.getDownload(animeId, episode, 'dub');
+    if (dub?.status === 'completed' && dub.filePath) return dub;
+    return null;
+  }
+
+  async startDownload({
+    anime,
+    episode,
+    streamUrl,
+    referer = '',
+    subtitles = [],
+    audioTrack = 'sub',
+    quality = 'HD',
+    isHls = true,
+    onProgress = null,
+  }) {
+    const Native = getAniPlayNative();
+    if (!Native?.downloadEpisode) {
+      throw new Error('Native download module unavailable');
+    }
+
+    const track = audioTrack === 'dub' ? 'dub' : 'sub';
+    const taskId = `${anime.id}_${episode}_${track}`;
+    const title = getTitle(anime);
+    const safeTitle = title.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+    const fileName = `${safeTitle}_ep${episode}_${track}_${anime.id}`;
+
+    const validSubtitles = (subtitles || []).filter((s) => {
+      const url = String(s?.file || s?.url || '').toLowerCase();
+      const lbl = `${s?.label || ''} ${s?.lang || ''}`.toLowerCase();
+      return Boolean(url) && !url.includes('thumbnails.vtt') && !lbl.includes('thumbnail') && !lbl.includes('sprite');
+    });
+
+    const entry = {
+      id: taskId,
+      taskId,
+      animeId: anime.id,
+      animeTitle: title,
+      episode: Number(episode),
+      track,
+      quality,
+      streamUrl,
+      isHls: Boolean(isHls),
+      coverImage: anime?.coverImage?.large || anime?.coverImage?.medium || '',
+      bannerImage: anime?.bannerImage || anime?.coverImage?.extraLarge || '',
+      format: anime?.format || 'TV',
+      status: 'downloading',
+      progress: 0,
+      filePath: null,
+      subtitlePath: null,
+      publicSubtitlePath: null,
+      subtitles: validSubtitles,
+      referer,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      createdAt: Date.now(),
+      error: null,
+    };
+
+    this.downloads[taskId] = entry;
+    if (onProgress) this._activeCallbacks.set(taskId, onProgress);
+    this._save();
+    this._emit(entry);
+
+    const engSub = validSubtitles.find(s =>
+      (s.label || '').toLowerCase().includes('eng') && s.subType !== 'signs'
+    ) || validSubtitles.find(s =>
+      (s.label || '').toLowerCase().includes('eng') || s.default
+    ) || validSubtitles[0];
+
+    const subCandidates = validSubtitles
+      .slice(0, 6)
+      .map((s, idx) => ({
+        idx,
+        label: s?.label || s?.lang || `Sub ${idx + 1}`,
+        url: s?.file || s?.url || '',
+        referer: s?.referer || referer || '',
+      }))
+      .filter((s) => Boolean(s.url));
+
+    const parsedPrefHeight = parseInt(String(quality || ''), 10);
+    const preferredHeight = Number.isFinite(parsedPrefHeight) && parsedPrefHeight > 0 ? parsedPrefHeight : 0;
+
+    await Native.downloadEpisode(
+      taskId,
+      streamUrl,
+      referer || '',
+      fileName,
+      Boolean(isHls),
+      engSub?.file || '',
+      preferredHeight,
+      track,
+      engSub?.referer || referer || '',
+      JSON.stringify(subCandidates)
+    );
+    return entry;
+  }
+
+  async cancelDownload(animeId, episode, track = 'sub') {
+    const taskId = `${animeId}_${episode}_${track}`;
+    const Native = getAniPlayNative();
+    if (Native?.cancelDownload) {
+      await Native.cancelDownload(taskId).catch(() => {});
+    }
+    this._activeCallbacks.delete(taskId);
+    delete this.downloads[taskId];
+    this._save();
+    this._emit({ taskId, status: 'cancelled' });
+  }
+
+  async removeDownload(taskId) {
+    const entry = this.downloads[taskId];
+    const Native = getAniPlayNative();
+    if (entry?.filePath && Native?.deleteLocalFile) {
+      await Native.deleteLocalFile(entry.filePath).catch(() => {});
+    }
+    const pathsToDelete = new Set();
+    if (entry?.subtitlePath) pathsToDelete.add(entry.subtitlePath);
+    if (entry?.publicSubtitlePath) pathsToDelete.add(entry.publicSubtitlePath);
+    if (Array.isArray(entry?.subtitles)) {
+      entry.subtitles.forEach((s) => {
+        if (s?.localPath) pathsToDelete.add(s.localPath);
       });
     }
-
-    // 2. Add completed/failed session items
-    for (const item of this.completedList) {
-      if (seenTasks.has(item.taskId)) continue;
-      const parts = item.taskId.split('_');
-      list.push({
-        taskId:     item.taskId,
-        animeId:    item.animeId    || parts[0],
-        animeTitle: item.animeTitle || 'Anime',
-        cover:      item.cover      || '',
-        episode:    item.episode    || parts[1],
-        track:      item.track      || parts[2] || 'sub',
-        status:     item.status,
-        progress:   item.progress,
-        error:      item.error,
-        remuxError: item.remuxError,
-        streamUrl:  item.streamUrl  || '',
-        referer:    item.referer    || '',
-        subtitles:  item.subtitles  || [],
-        timestamp:  Date.now()
-      });
-    }
-
-    return list;
-  }
-
-  // Save stream metadata for playback
-  saveStreamMetadata(animeId, animeTitle, cover, episode, track, streamUrl, referer = '', subtitles = []) {
-    _metaAdd(animeId, animeTitle, cover, episode, track, streamUrl, referer, subtitles);
-    const taskId = `${animeId}_${episode}_${track}`;
-    const found = this.completedList.find(x => x.taskId === taskId);
-    if (found) {
-      found.streamUrl = streamUrl;
-      found.referer = referer;
-      found.subtitles = subtitles;
-    }
-  }
-
-  // Query MediaStore for the local file path, then convert to a WebView-accessible HTTP URL
-  // using Capacitor's built-in local file server (supports byte-range requests for seeking).
-  // In web browser mode, returns the saved stream URL for seamless playback in Download Center.
-  async getLocalFileUri(animeTitle, episode, track = 'sub') {
-    if (!isNative || !OfflineDownloader) {
-      const epStr = String(episode);
-      const match = this.completedList.find(x =>
-        (x.animeTitle === animeTitle || x.animeId === animeTitle) &&
-        String(x.episode) === epStr &&
-        (x.track || 'sub') === track
-      ) || _metaLoad().find(x =>
-        (x.t === animeTitle || x.id.startsWith(animeTitle + '_')) &&
-        String(x.e) === epStr &&
-        (x.k || 'sub') === track
-      );
-
-      if (match) {
-        const streamUrl = match.streamUrl || match.u || null;
-        const subtitles = match.subtitles || match.s || [];
-        const subtitleUri = subtitles[0]?.url || subtitles[0]?.file || null;
-        const referer = match.referer || match.r || '';
-        return {
-          videoUri: streamUrl,
-          subtitleUri,
-          subtitleContent: null,
-          subtitles,
-          referer,
-          isStream: true
-        };
-      }
-      return { videoUri: null, subtitleUri: null, subtitleContent: null };
-    }
-    const displayName = getEpisodeFilename(animeTitle, episode, track);
-    try {
-      const result = await OfflineDownloader.getLocalVideoUri({ displayName });
-
-      let videoUri = null;
-      let subtitleUri = null;
-      let subtitleContent = result.subtitleContent || null;
-
-      if (result.filePath) {
-        const { Capacitor } = await import('@capacitor/core');
-        const toCapacitorUrl = (p) => {
-          if (!p) return null;
-          const clean = p.startsWith('file://') ? p : `file://${p}`;
-          return Capacitor.convertFileSrc(clean);
-        };
-        videoUri = toCapacitorUrl(result.filePath);
-        subtitleUri = toCapacitorUrl(result.subtitlePath);
-      }
-
-      return { videoUri, subtitleUri, subtitleContent };
-    } catch (e) {
-      console.error('[DownloadManager] getLocalFileUri failed:', e);
-      return { videoUri: null, subtitleUri: null, subtitleContent: null };
-    }
-  }
-
-  // Cancel and immediately kill an active or queued download, and delete files from disk
-  async cancelDownload(animeId, episode, track = 'sub', animeTitle = '') {
-    const taskId = `${animeId}_${episode}_${track}`;
-    this.cancelledTasks.add(taskId);
-    delete this.activeProgress[taskId];
-    delete this.pendingMeta[taskId];
-    this.completedList = this.completedList.filter(x => x.taskId !== taskId);
-    _metaRemove(taskId);
-
-    if (isNative && OfflineDownloader) {
-      try {
-        if (OfflineDownloader.cancelDownload) {
-          await OfflineDownloader.cancelDownload({ taskId, animeId: String(animeId), episode: String(episode), track });
-        }
-        if (OfflineDownloader.deleteEpisode) {
-          await OfflineDownloader.deleteEpisode({ animeTitle: animeTitle || '', episode: String(episode), track, animeId: String(animeId) });
-        }
-      } catch (e) {
-        console.warn('[DownloadManager] Native cancel/delete error:', e);
+    if (Native?.deleteLocalFile) {
+      for (const p of pathsToDelete) {
+        await Native.deleteLocalFile(p).catch(() => {});
       }
     }
-
-    this.notify({ taskId, status: 'deleted', progress: 0 });
-  }
-
-  // Delete a downloaded episode completely from storage
-  async deleteDownload(animeId, episode, track = 'sub', animeTitle = '') {
-    return this.cancelDownload(animeId, episode, track, animeTitle);
-  }
-
-  // Open stream in external downloader (1DM/ADM) or player (VLC/MX Player)
-  async openExternalDownloader(url, referer, title, targetPackage = '') {
-    if (!isNative || !OfflineDownloader) {
-      console.log('[DownloadManager] Mock external download URL:', url);
-      return;
-    }
-    return OfflineDownloader.openExternalDownloader({ url, referer, title, package: targetPackage });
+    delete this.downloads[taskId];
+    this._save();
+    this._emit({ taskId, status: 'removed' });
   }
 }
 

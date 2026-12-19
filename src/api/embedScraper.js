@@ -11,7 +11,7 @@
  *   handles scraping in dev mode via the local proxy.
  */
 
-import { registerPlugin, Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, registerPlugin } from '../utils/nativeHttp.js';
 import { resolveMegaPlayStream } from '../utils/megaplayDecrypt.js';
 
 const isNative = typeof window !== 'undefined' && (
@@ -193,10 +193,8 @@ export async function scrapeEmbedDirectly(embedUrl, referer) {
         html = typeof resp.data === 'string' ? resp.data : JSON.stringify(resp.data);
       }
     } else {
-      let fetchUrl = embedUrl;
-      if (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
-        fetchUrl = `/api/scrape?url=${encodeURIComponent(embedUrl)}&referer=${encodeURIComponent(referer || origin + '/')}`;
-      }
+      const baseProxy = '';
+      const fetchUrl = `${baseProxy}/api/scrape?url=${encodeURIComponent(embedUrl)}&referer=${encodeURIComponent(referer || origin + '/')}`;
       const res = await fetch(fetchUrl, { headers });
       if (res.ok) {
         html = await res.text();
@@ -424,8 +422,14 @@ export function scrapeEmbedNative(embedUrl, referer, timeoutMs = 8000, options =
     let listenerHandle = null;
 
     const cleanup = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (listenerHandle) listenerHandle.remove();
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (listenerHandle) {
+        try { listenerHandle.remove(); } catch (_) {}
+        listenerHandle = null;
+      }
       if (isNative && NativeEmbedScraper) {
         NativeEmbedScraper.stopScrape({ sessionId }).catch(() => {});
       }
@@ -511,7 +515,11 @@ export function scrapeEmbedNative(embedUrl, referer, timeoutMs = 8000, options =
 
         resolve(resultObj);
       }).then(handle => {
-        listenerHandle = handle;
+        if (settled) {
+          try { handle.remove(); } catch (_) {}
+        } else {
+          listenerHandle = handle;
+        }
       });
 
       // Start the native hidden WebView scrape

@@ -1,18 +1,406 @@
-import { fetchM3U8Playlist, getServerSortPriority } from '../api/stream.js';
+import { fetchM3U8Playlist, getServerSortPriority, isStreamUrlDead } from '../api/stream.js';
 
-export const sortServers = (list) => {
+export function getCdnHost(url) {
+  if (!url || typeof url !== 'string') return '';
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isHindiServer(s) {
+  if (!s) return false;
+  if (s.isHindi === true) return true;
+  if (s.type === 'hindi') return true;
+  if (typeof s.id === 'string' && s.id.startsWith('hindi_')) return true;
+  const n = (s.name || '').toLowerCase();
+  const o = (s.originalName || '').toLowerCase();
+  const p = (s.provider || '').toLowerCase();
+  const f = (s.family || '').toLowerCase();
+  const u = ((s.videoUrl || '') + ' ' + (s.embedUrl || '')).toLowerCase();
+  return (
+    n.includes('hindi') || o.includes('hindi') || p.includes('hindi') || f.includes('hindi') ||
+    n.includes('salt') || o.includes('salt') || u.includes('animesalt') ||
+    n.includes('dekho') || o.includes('dekho') || u.includes('animedekho') ||
+    f.includes('hindi_megaplay') || f.includes('hindi_megavid') || f.includes('hindi_vidmoly') || f.includes('hindi_dekho')
+  );
+}
+
+export function getServerFamily(server) {
+  if (!server) return 'other';
+  const name = (server.name || '').toLowerCase();
+  const orig = (server.originalName || '').toLowerCase();
+  const embed = (server.embedUrl || '').toLowerCase();
+  const video = (server.videoUrl || '').toLowerCase();
+  const referer = (server.referer || '').toLowerCase();
+  const all = `${name} ${orig} ${embed} ${video} ${referer}`;
+
+  if (all.includes('hstream') || all.includes('hentaicity')) return 'hstream';
+
+  // Hindi dubs: strict check so Hindi servers NEVER become AniHD, AniWaves, or Gogo
+  const isHindi = server.isHindi === true ||
+    (server.type || '').toLowerCase() === 'hindi' ||
+    (typeof server.id === 'string' && server.id.startsWith('hindi_')) ||
+    name.includes('hindi') || orig.includes('hindi') ||
+    name.includes('salt') || orig.includes('salt') || embed.includes('animesalt') ||
+    name.includes('dekho') || orig.includes('dekho') || embed.includes('animedekho') ||
+    all.includes('ravok') || all.includes('as-cdn');
+
+  if (isHindi) {
+    if (all.includes('vidmoly')) return 'hindi_vidmoly';
+    if (all.includes('vidstream') || all.includes('megavid') || all.includes('ravok') || all.includes('as-cdn')) return 'hindi_vidstream';
+    if (all.includes('vid.megaplay.su') || (all.includes('megaplay') && !all.includes('megaplay.buzz'))) return 'hindi_megaplay';
+    if (all.includes('streamtape') || name.includes('dekho') || orig.includes('dekho')) return 'hindi_dekho';
+    return 'hindi_vidstream';
+  }
+
+  // Server 1 (Primary: MegaVid / Zoko / Waves) - Check stream/embed/referer domains FIRST so MegaVid/Zoko NEVER gets misclassified!
+  if (
+    server.family === 'megavid' ||
+    name.includes('megavid') || orig.includes('megavid') ||
+    video.includes('megavid.buzz') || embed.includes('megavid.buzz') ||
+    all.includes('megavid.se') ||
+    all.includes('zokoanime') ||
+    all.includes('dramahot') ||
+    all.includes('drama1.cfd') ||
+    all.includes('echovideo') ||
+    all.includes('roburnt') ||
+    all.includes('dpopdrop') ||
+    all.includes('savedly') ||
+    all.includes('burntburst') ||
+    all.includes('winghoster') ||
+    all.includes('vhscdn') ||
+    all.includes('.store') ||
+    all.includes('eclipseharbor') ||
+    all.includes('emeralddrift') ||
+    all.includes('play.echovideo.ru') ||
+    name.includes('waves') || orig.includes('waves') ||
+    server.family === 'waves'
+  ) {
+    return 'waves';
+  }
+
+  // AniHD / MegaPlay / MegaCloud / HD-1 / HD-2 (Family 1)
+  if (
+    name.includes('anihd') || orig.includes('anihd') ||
+    name.includes('megaplay') || orig.includes('megaplay') ||
+    name.includes('megacloud') || orig.includes('megacloud') ||
+    name === 'hd-1' || orig === 'hd-1' || name === 'hd-2' || orig === 'hd-2' ||
+    name.startsWith('hd-1') || orig.startsWith('hd-1') || name.startsWith('hd-2') || orig.startsWith('hd-2') ||
+    name.includes('vidstream-2') || orig.includes('vidstream-2') ||
+    ((name.includes('vidstream') || orig.includes('vidstream')) && !all.includes('vidstreaming')) ||
+    embed.includes('megaplay.buzz') ||
+    embed.includes('megacloud') ||
+    embed.includes('nexabloom') ||
+    embed.includes('midnightvale') ||
+    embed.includes('nekotube') ||
+    embed.includes('veloxcdn') ||
+    embed.includes('vidtube') ||
+    embed.includes('crystaldrift') ||
+    embed.includes('mistyhorizon') ||
+    video.includes('nexabloom') ||
+    video.includes('midnightvale') ||
+    video.includes('nekotube') ||
+    video.includes('veloxcdn') ||
+    video.includes('crystaldrift') ||
+    video.includes('mistyhorizon') ||
+    all.includes('anihd-1') ||
+    all.includes('anihd-b') ||
+    all.includes('anivid') ||
+    all.includes('wanderingworlds') ||
+    all.includes('midnightvoyage') ||
+    all.includes('goldenanchor') ||
+    all.includes('twilightharbor') ||
+    all.includes('kryntal') ||
+    all.includes('norami') ||
+    all.includes('imgnex') ||
+    all.includes('dokicloud') ||
+    all.includes('akirax') ||
+    all.includes('shiora') ||
+    all.includes('mikora') ||
+    all.includes('quavex') ||
+    all.includes('streamzone') ||
+    all.includes('silverorbit') ||
+    all.includes('stellarfrontier') ||
+    all.includes('frontier.space') ||
+    all.includes('shadownest') ||
+    all.includes('hiddenvertex') ||
+    all.includes('vertex') ||
+    all.includes('rapid-cloud') ||
+    all.includes('mfast') ||
+    all.includes('anikoto') ||
+    all.includes('anipixcdn') ||
+    server.family === 'anihd'
+  ) {
+    return 'anihd';
+  }
+
+  // GogoAnime / Vidstreaming (Family 3)
+  if (
+    name.includes('vidstreaming') || orig.includes('vidstreaming') ||
+    name.includes('gogo') || orig.includes('gogo') ||
+    name.includes('streamsb') || orig.includes('streamsb') ||
+    name.includes('streamhg') || orig.includes('streamhg') ||
+    name.includes('earnvids') || orig.includes('earnvids') ||
+    embed.includes('anihdplay') || embed.includes('embtuku') ||
+    server.family === 'gogo'
+  ) {
+    return 'gogo';
+  }
+
+  return 'other';
+}
+
+export function isFamilyStreamContaminated(family, url, referer = '') {
+  if (!url || typeof url !== 'string') return false;
+  const fam = (family || '').toLowerCase();
+  const u = `${url} ${referer || ''}`.toLowerCase();
+  if (fam === 'anihd' || fam === 'hd-1' || fam === 'hd-2' || fam.includes('megaplay') || fam.includes('megacloud') || fam === 'other') {
+    // AniHD must NEVER contain Waves stream URLs or referers
+    if (u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') || u.includes('savedly') || u.includes('burntburst') || u.includes('play.echovideo.ru')) {
+      return true;
+    }
+  } else if (fam === 'waves') {
+    // Waves must NEVER contain MegaPlay / Nexabloom / Server 2 CDN URLs
+    if (
+      u.includes('megaplay.buzz') || u.includes('nexabloom') || u.includes('midnightvale') ||
+      u.includes('vid.megaplay.su') || u.includes('nekotube') || u.includes('veloxcdn') ||
+      u.includes('crystaldrift') || u.includes('mistyhorizon') || u.includes('vidtube.site') ||
+      u.includes('imgnex') || u.includes('shiora')
+    ) {
+      return true;
+    }
+  } else if (fam.startsWith('hindi_')) {
+    // Hindi streams must NEVER be mainstream AniHD or Waves streams
+    if (u.includes('megaplay.buzz') || u.includes('echovideo')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getCanonicalFamilyRank(family, isHindi = false) {
+  if (isHindi) {
+    if (family === 'hindi_vidstream' || family === 'hindi_megavid' || family === 'hindi_megaplay') return 1;
+    if (family === 'hindi_vidmoly') return 2;
+    if (family === 'hindi_dekho') return 3;
+    return 4;
+  }
+  if (family === 'waves') return 1;
+  if (family === 'anihd') return 2;
+  return 3;
+}
+
+export const sortServers = (list, isScrapingActive = false) => {
   if (!Array.isArray(list)) return [];
-  return [...list].sort((a, b) => {
-    // 1. Authoritative CDN & server priority (Vidstream #1, HD-1 #2, ..., WavesHD fallback)
-    const pA = getServerSortPriority(a.name);
-    const pB = getServerSortPriority(b.name);
-    if (pA !== pB) return pA - pB;
+  const cleanList = list.filter(s => {
+    if (!s) return false;
+    if (s._isDead) return false;
+    if (s.videoUrl && isStreamUrlDead(s.videoUrl)) return false;
+    if (s.embedUrl && isStreamUrlDead(s.embedUrl)) return false;
+    const n = (s?.name || '').toLowerCase();
+    const u = ((s?.videoUrl || '') + ' ' + (s?.embedUrl || '')).toLowerCase();
+    if (n.includes('abyss') || n.includes('animo') || u.includes('abyssplayer') || u.includes('sssrr.org')) return false;
+    // Exclude non-working Dekho Hindi servers (only Vidmoly and VidStream are valid for Dekho)
+    if (n.includes('dekho') && !n.includes('vidmoly') && !n.includes('vidstream')) return false;
 
-    // 2. Tie-breaker only: Favor pre-resolved HLS streams
-    const aDirect = (a.isHLS && a.videoUrl && !a.videoUrl.includes('proxy/placeholder') && !a.videoUrl.includes('megaplay.buzz/stream/')) ? 0 : 1;
-    const bDirect = (b.isHLS && b.videoUrl && !b.videoUrl.includes('proxy/placeholder') && !b.videoUrl.includes('megaplay.buzz/stream/')) ? 0 : 1;
-    return aDirect - bDirect;
+    // Purge expired signed CDN tokens (e.g. ravok.buzz or tokens with expires= in past)
+    const expMatch = u.match(/[?&]expires=(\d+)/i) || u.match(/[?&]exp=(\d+)/i);
+    if (expMatch) {
+      const expSec = Number(expMatch[1]);
+      if (expSec > 0 && Math.floor(Date.now() / 1000) >= expSec - 60) return false;
+    }
+
+    const fam = s?.family || getServerFamily(s);
+    if (s?.videoUrl && isFamilyStreamContaminated(fam, s.videoUrl, s?.referer)) {
+      s.videoUrl = '';
+      s.isHLS = false;
+    }
+    if (s?.embedUrl && isFamilyStreamContaminated(fam, s.embedUrl, s?.referer)) {
+      s.embedUrl = '';
+    }
+
+    return true;
   });
+
+  // Group by (type + family) to merge identical CDN streams into unique providers
+  const groups = new Map();
+  for (const s of cleanList) {
+    const family = s.family || getServerFamily(s);
+    const isHnd = family.startsWith('hindi_') || s.isHindi || s.type === 'hindi' || isHindiServer(s);
+    const type = isHnd ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
+    const key = `${type}_${family}`;
+
+    if (!groups.has(key)) {
+      groups.set(key, []);
+    }
+    groups.get(key).push({ ...s, type, family });
+  }
+
+  const deduplicated = [];
+
+  for (const [key, candidates] of groups.entries()) {
+    // Pick the best ready candidate in this family
+    candidates.sort((a, b) => {
+      // 1. Direct stream ready (avoid raw embed URLs or ISP-blocked tiktokcdn)
+      const aUrlLow = (a.videoUrl || '').toLowerCase();
+      const bUrlLow = (b.videoUrl || '').toLowerCase();
+      const aDirect = (aUrlLow.includes('.m3u8') && !aUrlLow.includes('proxy/placeholder') && !aUrlLow.includes('megaplay.buzz/stream/') && !aUrlLow.includes('vidtube.site/stream/') && !aUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
+      const bDirect = (bUrlLow.includes('.m3u8') && !bUrlLow.includes('proxy/placeholder') && !bUrlLow.includes('megaplay.buzz/stream/') && !bUrlLow.includes('vidtube.site/stream/') && !bUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
+      if (aDirect !== bDirect) return aDirect - bDirect;
+
+      // 2. Penalize noticeably slow backup CDNs (e.g. veloxcdn ~550ms TTFB) behind fast mirrors (nekotube/crystaldrift)
+      const cdnTier = (u) => {
+        if (!u || !u.includes('.m3u8')) return 1;
+        if (u.includes('tiktokcdn.com')) return 4;
+        if (u.includes('veloxcdn')) return 2;
+        return 0;
+      };
+      const aTier = cdnTier(aUrlLow);
+      const bTier = cdnTier(bUrlLow);
+      if (aTier !== bTier) return aTier - bTier;
+
+      // 3. Cloud Edge preference
+      const aCloud = (a.name || '').includes('Cloud Edge') || (a.originalName || '').includes('Cloud Edge') ? 0 : 1;
+      const bCloud = (b.name || '').includes('Cloud Edge') || (b.originalName || '').includes('Cloud Edge') ? 0 : 1;
+      if (aCloud !== bCloud) return aCloud - bCloud;
+
+      // 4. Server priority
+      const pA = getServerSortPriority(a.originalName || a.name, a.type, a.isHLS, a.family);
+      const pB = getServerSortPriority(b.originalName || b.name, b.type, b.isHLS, b.family);
+      return pA - pB;
+    });
+
+    const primary = candidates[0];
+    const existingMirrors = primary.mirrors || [];
+    const otherCandidates = candidates.slice(1);
+    const combinedMirrors = [...existingMirrors, ...otherCandidates].filter(m =>
+      m.videoUrl !== primary.videoUrl || m.embedUrl !== primary.embedUrl
+    );
+
+    const family = primary.family || getServerFamily(primary);
+    const preservedOrigName = primary.originalName && !primary.originalName.startsWith('Server ')
+      ? primary.originalName
+      : (primary.name && !primary.name.startsWith('Server ') ? primary.name : family);
+
+    deduplicated.push({
+      ...primary,
+      originalName: preservedOrigName,
+      family,
+      mirrors: combinedMirrors
+    });
+  }
+
+  // Sort overall deterministically by canonical family rank and priority
+  deduplicated.sort((a, b) => {
+    const isAHnd = a.family?.startsWith('hindi_') || a.isHindi || a.type === 'hindi' || isHindiServer(a);
+    const isBHnd = b.family?.startsWith('hindi_') || b.isHindi || b.type === 'hindi' || isHindiServer(b);
+    const rA = getCanonicalFamilyRank(a.family || getServerFamily(a), isAHnd);
+    const rB = getCanonicalFamilyRank(b.family || getServerFamily(b), isBHnd);
+    if (rA !== rB) return rA - rB;
+
+    const pA = getServerSortPriority(a.originalName || a.name, a.type, a.isHLS, a.family);
+    const pB = getServerSortPriority(b.originalName || b.name, b.type, b.isHLS, b.family);
+    return pA - pB;
+  });
+
+  // Assign clean standardized labels: Server 1 (Fastest), Server 2, Server 3
+  // Keep SUB, English DUB, and HINDI DUB counts strictly independent.
+  // Maintain deterministic canonical ranks so AniHD (Server 2) NEVER masquerades as Server 1.
+  const trackCounts = { sub: 0, dub: 0, hindi: 0 };
+
+  for (const s of deduplicated) {
+    const isHindi = s.isHindi || s.family?.startsWith('hindi_') || isHindiServer(s);
+    if (isHindi) {
+      s.isHindi = true;
+      s.type = 'hindi';
+      // Fix referer for Hindi servers to match provider CDN
+      const u = (s.videoUrl || '').toLowerCase();
+      if (u.includes('ravok.buzz') || (s.originalName || '').toLowerCase().includes('vidstream') || (s.name || '').toLowerCase().includes('vidstream') || s.family === 'hindi_vidstream') {
+        s.referer = 'https://ravok.buzz/';
+      } else if (u.includes('as-cdn') || (s.originalName || '').toLowerCase().includes('salt')) {
+        s.referer = 'https://animesalt.ro/';
+      } else if (u.includes('megavid.buzz')) {
+        s.referer = 'https://megavid.buzz/';
+      } else if (u.includes('vidmoly') || u.includes('vmpx') || u.includes('vmbox') || u.includes('vmnow') || (s.originalName || '').toLowerCase().includes('vidmoly') || s.family === 'hindi_vidmoly') {
+        s.referer = 'https://vidmoly.biz/';
+      } else if (u.includes('vid.megaplay.su')) {
+        s.referer = 'https://vid.megaplay.su/';
+      }
+    }
+    const trkKey = isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
+    const cRank = getCanonicalFamilyRank(s.family, isHindi);
+
+    // Canonical rank is deterministic:
+    // Waves / MegaVid / Zoko is ALWAYS rank 1 (Server 1).
+    // AniHD / MegaPlay is ALWAYS rank 2 (Server 2).
+    // AniHD NEVER masquerades as Server 1 even if MegaVid/Waves is absent or still loading!
+    let rank = cRank;
+    if (!rank || rank > 4) {
+      trackCounts[trkKey] = (trackCounts[trkKey] || 0) + 1;
+      rank = Math.max(3, trackCounts[trkKey]);
+    }
+
+    s.rank = rank;
+    s.id = `${trkKey}_${rank}`;
+    s.track = trkKey;
+    s.displayName = rank === 1 ? 'Server 1 (Fastest)' : `Server ${rank}`;
+    s.name = s.displayName;
+    if (isHindi) {
+      if (s.family === 'hindi_vidstream' || (s.originalName || '').toLowerCase().includes('vidstream') || (s.name || '').toLowerCase().includes('vidstream')) {
+        s.provider = 'VidStream Hindi';
+      } else if (s.family === 'hindi_megaplay' || (s.originalName || '').toLowerCase().includes('megaplay')) {
+        s.provider = 'MegaPlay Hindi';
+      } else if (s.family === 'hindi_vidmoly' || (s.originalName || '').toLowerCase().includes('vidmoly')) {
+        s.provider = 'Vidmoly Hindi';
+      } else if (s.family === 'hindi_dekho' || (s.originalName || '').toLowerCase().includes('dekho')) {
+        s.provider = 'Dekho Direct';
+      } else {
+        s.provider = 'MegaVid Hindi';
+      }
+    } else {
+      s.provider = s.family === 'anihd' ? 'AniHD'
+        : (s.family === 'waves' ? 'MegaVid'
+          : (s.family === 'gogo' ? 'Gogo' : 'Mirror'));
+    }
+  }
+
+  // ⚡ User Requirement: Strictly maintain ONLY TWO primary servers for SUB and DUB:
+  // Server 1 (Fastest) and Server 2.
+  // Any extra servers (e.g. Gogo, Vidstreaming, extra mirrors) MUST NEVER appear as "Server 3" in the UI.
+  // Instead, attach them as backup mirrors under Server 1 so failover works seamlessly without UI clutter!
+  const primaryVisibleServers = [];
+  const extraMirrorsByTrack = { sub: [], dub: [], hindi: [] };
+
+  for (const s of deduplicated) {
+    const isHindi = s.isHindi || s.family?.startsWith('hindi_') || isHindiServer(s);
+    const trkKey = isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
+    if (!isHindi && s.rank > 2) {
+      extraMirrorsByTrack[trkKey].push(s);
+    } else {
+      primaryVisibleServers.push(s);
+    }
+  }
+
+  // Attach extra mirrors to Server 1
+  for (const s of primaryVisibleServers) {
+    const trkKey = s.isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
+    if (!s.isHindi && s.rank === 1 && extraMirrorsByTrack[trkKey]?.length > 0) {
+      s.mirrors = [...(s.mirrors || []), ...extraMirrorsByTrack[trkKey]];
+      extraMirrorsByTrack[trkKey] = [];
+    }
+  }
+  // If Server 1 was not present, attach to Server 2
+  for (const s of primaryVisibleServers) {
+    const trkKey = s.isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
+    if (!s.isHindi && s.rank === 2 && extraMirrorsByTrack[trkKey]?.length > 0) {
+      s.mirrors = [...(s.mirrors || []), ...extraMirrorsByTrack[trkKey]];
+      extraMirrorsByTrack[trkKey] = [];
+    }
+  }
+
+  return primaryVisibleServers;
 };
 
 /**
@@ -22,43 +410,130 @@ export const sortServers = (list) => {
  * For unreleased anime, returns 0.
  * For finished anime, returns the total episode count.
  */
+function hasStartDatePassed(startDate, nowMs = Date.now()) {
+  const year = Number(startDate?.year);
+  if (!year) return false;
+
+  const now = new Date(nowMs);
+  const currentYear = now.getFullYear();
+  if (year < currentYear) return true;
+  if (year > currentYear) return false;
+
+  // Same year: avoid treating year-only or same-month partial dates as already released.
+  const month = Number(startDate?.month);
+  if (!month) return false;
+
+  const currentMonth = now.getMonth() + 1;
+  if (month < currentMonth) return true;
+  if (month > currentMonth) return false;
+
+  const day = Number(startDate?.day);
+  if (!day) return false;
+
+  return new Date(year, month - 1, day).getTime() <= nowMs - 86_400_000;
+}
+
+/**
+ * Returns true when an anime has no aired episodes yet (upcoming / pre-premiere).
+ */
+export function isAnimeUnreleased(anime) {
+  if (!anime) return false;
+  const aired = getAiredEpisodeCount(anime);
+  if (anime.status === 'NOT_YET_RELEASED') {
+    return !aired || aired <= 0;
+  }
+  if (anime.status === 'RELEASING' && anime.nextAiringEpisode?.episode === 1 && aired <= 0) {
+    return true;
+  }
+  return false;
+}
+
 export function getAiredEpisodeCount(anime) {
   if (!anime) return 0;
 
-  const currentYear = new Date().getFullYear();
-  const startYear = anime.startDate?.year;
+  const nowMs = Date.now();
+  const currentYear = new Date(nowMs).getFullYear();
+  const startYear = Number(anime.startDate?.year) || 0;
+  const nextEp = anime.nextAiringEpisode?.episode;
+  const nextAiringAtMs = Number(anime.nextAiringEpisode?.airingAt) * 1000;
+
+  if (nextEp === 1 && Number.isFinite(nextAiringAtMs) && nextAiringAtMs > nowMs) {
+    return 0;
+  }
 
   if (anime.status === 'NOT_YET_RELEASED') {
-    // If start date is in the past, it's an AniList database anomaly (e.g. older unlisted OVA/hentai)
-    if (startYear && startYear <= currentYear) {
+    // Only treat as an AniList database anomaly if startDate has definitively passed.
+    if (hasStartDatePassed(anime.startDate, nowMs)) {
       return anime.episodes || 1;
     }
     return 0;
   }
 
   const isAiring = anime.status === 'RELEASING';
-  const nextEp = anime.nextAiringEpisode?.episode;
 
   if (isAiring && nextEp && nextEp > 1) {
     return nextEp - 1;
   }
   if (isAiring && nextEp === 1) {
+    // If start date is in a past year or anime has multiple episodes listed, nextEp === 1 is invalid/stale
+    if ((startYear && startYear < currentYear) || (anime.episodes && anime.episodes > 1)) {
+      return anime.episodes || 1;
+    }
     return 0;
   }
-  // RELEASING with no nextAiringEpisode (AniList data gap for long-running anime or ongoing OVAs):
-  // Trust anime.episodes if present; otherwise return 1 so the UI never shows "0 episodes"
-  // for a show that is actively streaming content.
+  // RELEASING with no nextAiringEpisode (AniList data gap, Kitsu/MAL fallback, or ongoing OVAs):
+  // Prevent ghost/fake 12 or 24 episode buttons by dynamically calculating aired weeks or checking live scraper count
   if (isAiring && !nextEp) {
+    // 1. Check if scrapers have already discovered the verified episode count on streaming servers
+    if (anime.id) {
+      try {
+        const discovered = Number(localStorage.getItem(`discovered_ep_count_${anime.id}`));
+        if (discovered && discovered > 0) {
+          return Math.min(discovered, anime.episodes || discovered);
+        }
+      } catch (_) { }
+    }
+
+    // 2. Dynamic air date calculation (Weeks elapsed since premiere)
+    if (startYear && anime.startDate?.month && anime.startDate?.day) {
+      const startMs = new Date(startYear, anime.startDate.month - 1, anime.startDate.day).getTime();
+      const nowMs = Date.now();
+      if (nowMs < startMs) return 0; // Not yet premiered!
+      const elapsedWeeks = Math.floor((nowMs - startMs) / (7 * 24 * 60 * 60 * 1000)) + 1;
+      const planned = anime.episodes || Infinity;
+      return Math.min(elapsedWeeks, planned);
+    }
+
+    // 3. Fallback: If premiere year is in the past, trust episodes; if current year without dates, trust anime.episodes or 1
+    if (startYear && startYear < currentYear) {
+      return anime.episodes || 1;
+    }
     return anime.episodes || 1;
   }
-  return anime.episodes || (anime.status === 'FINISHED' ? 1 : 0);
+
+  // Fallback for FINISHED or partial metadata objects (e.g. Continue Watching / History):
+  // Also check live scraper episode discovery count & latestEpisode before returning 0.
+  let discovered = 0;
+  if (anime.id) {
+    try {
+      discovered = Number(localStorage.getItem(`discovered_ep_count_${anime.id}`)) || 0;
+    } catch (_) { }
+  }
+  const hinted = Number(anime.episodes || anime.latestEpisode || 0);
+  if (hinted > 0) return Math.max(hinted, discovered);
+  if (discovered > 0) return discovered;
+  return anime.status === 'FINISHED' ? 1 : 0;
 }
 
 export const isDownloadable = (srv) => {
   if (!srv) return false;
   const name = (srv.name || '').toLowerCase();
+  const orig = (srv.originalName || '').toLowerCase();
+  const prov = (srv.provider || '').toLowerCase();
+  const fam = (srv.family || '').toLowerCase();
   const embedUrl = (srv.embedUrl || '').toLowerCase();
   const videoUrl = (srv.videoUrl || '').toLowerCase();
+  const allNames = `${name} ${orig} ${prov} ${fam}`;
 
   // 1. Block known dead, broken, or unextractable iframe hosts
   // - WavesHD is iframe-only via echovideo unless already resolved to direct HLS
@@ -66,40 +541,53 @@ export const isDownloadable = (srv) => {
   // - dood / playmogo are dead/parked
   // - vivibebe / ibyteimg are 403 domain forbidden
   // - bibiemb / vibevibe are 500 account trouble
-  if (name.includes('anivid') || embedUrl.includes('anivid') || videoUrl.includes('anivid') || embedUrl.includes('vidplay') || videoUrl.includes('vidplay')) return false;
-  if ((name.includes('waves') || embedUrl.includes('echovideo') || videoUrl.includes('echovideo')) && !srv.isHLS && !videoUrl.includes('.m3u8')) return false;
-  if (name.includes('dood') || name.includes('playmogo') || embedUrl.includes('dood') || embedUrl.includes('playmogo') || videoUrl.includes('dood') || videoUrl.includes('playmogo')) return false;
+  if (allNames.includes('anivid') || embedUrl.includes('anivid') || videoUrl.includes('anivid') || embedUrl.includes('vidplay') || videoUrl.includes('vidplay')) return false;
+  if ((allNames.includes('waves') || embedUrl.includes('echovideo') || videoUrl.includes('echovideo')) && !srv.isHLS && !videoUrl.includes('.m3u8')) return false;
+  if (allNames.includes('dood') || allNames.includes('playmogo') || embedUrl.includes('dood') || embedUrl.includes('playmogo') || videoUrl.includes('dood') || videoUrl.includes('playmogo')) return false;
   if (embedUrl.includes('vivibebe') || videoUrl.includes('vivibebe') || videoUrl.includes('ibyteimg') || videoUrl.includes('byteimg')) return false;
+  // Exclude non-working Dekho Hindi servers (only Vidmoly and VidStream are valid for Dekho)
+  if (allNames.includes('dekho') && !allNames.includes('vidmoly') && !allNames.includes('vidstream') && !embedUrl.includes('vidmoly') && !embedUrl.includes('ravok.buzz')) return false;
+
   // 2. Already confirmed direct HLS or video streams
   if (srv.isHLS || videoUrl.includes('.m3u8') || videoUrl.includes('.mp4')) {
     return true;
   }
 
   // 3. Known downloadable & decryptable providers that can be resolved on-demand:
-  // - AniHD, NekoHD, MegaPlay, Neko-VidStream, VidStream, StreamHG, Earnvids, Otaku, etc.
-  const isSupportedProvider = 
-    name.includes('anihd') ||
-    name.includes('neko') ||
-    name.includes('megaplay') ||
-    name.includes('vidstream') ||
-    name.includes('streamhg') ||
-    name.includes('earnvids') ||
-    name.includes('otaku') ||
-    name.includes('gogo') ||
-    name.includes('anitaku') ||
-    name.includes('hstream') ||
-    name.includes('hentaicity');
+  // - AniHD, NekoHD, MegaPlay, MegaVid, Neko-VidStream, VidStream, Vidmoly, StreamHG, Earnvids, Otaku, etc.
+  const isSupportedProvider =
+    allNames.includes('anihd') ||
+    allNames.includes('neko') ||
+    allNames.includes('megaplay') ||
+    allNames.includes('megavid') ||
+    allNames.includes('salt') ||
+    allNames.includes('vidstream') ||
+    allNames.includes('vidmoly') ||
+    allNames.includes('streamhg') ||
+    allNames.includes('earnvids') ||
+    allNames.includes('otaku') ||
+    allNames.includes('gogo') ||
+    allNames.includes('anitaku') ||
+    allNames.includes('hstream') ||
+    allNames.includes('hentaicity') ||
+    allNames.includes('server') ||
+    fam.startsWith('hindi_') ||
+    fam === 'anihd' || fam === 'waves' || fam === 'gogo';
 
   if (isSupportedProvider) return true;
 
   // 4. Supported embed/video domains that can be decrypted on-demand
-  const isSupportedUrl = 
+  const isSupportedUrl =
+    embedUrl.includes('vidmoly') ||
     embedUrl.includes('megaplay') ||
+    embedUrl.includes('megavid') ||
     embedUrl.includes('megacloud') ||
     embedUrl.includes('anineko') ||
     embedUrl.includes('otakuhg') ||
     embedUrl.includes('otakuvid') ||
+    videoUrl.includes('vidmoly') ||
     videoUrl.includes('megaplay') ||
+    videoUrl.includes('megavid') ||
     videoUrl.includes('megacloud') ||
     videoUrl.includes('anineko');
 
@@ -127,9 +615,9 @@ export const enrichDubSubtitles = (list, extraSubs = []) => {
   // Add subtitles from non-hardsub SUB servers
   for (const s of list) {
     const low = (s.name || '').toLowerCase();
-    const isDub = s.type === 'dub' || low.includes('dub');
+    const isDub = s.type === 'dub' || s.type === 'hindi' || low.includes('dub') || low.includes('hindi');
     // Do not borrow subtitles from hardsub or waves servers
-    if (low.includes('hardsub') || low.includes('hard') || low.includes('waves')) continue;
+    if (low.includes('hardsub') || low.includes('waves')) continue;
     if (s.subtitles?.length) {
       for (const sub of s.subtitles) {
         const url = sub.file || sub.url;
@@ -146,11 +634,11 @@ export const enrichDubSubtitles = (list, extraSubs = []) => {
   return list.map(s => {
     // Do NOT attach external subtitles to HardSub or WavesHD servers (they use burned-in subtitles)
     const low = (s.name || '').toLowerCase();
-    if (low.includes('hardsub') || low.includes('hard') || low.includes('waves')) {
+    if (low.includes('hardsub') || low.includes('waves')) {
       return s;
     }
 
-    const isDub = s.type === 'dub' || low.includes('dub');
+    const isDub = s.type === 'dub' || s.type === 'hindi' || low.includes('dub') || low.includes('hindi');
     if (isDub) {
       // For DUB servers: always ensure full dialogue SUB subtitles are shared!
       // Keep any existing dub tracks (like Signs & Songs) and merge full dialogue tracks.
@@ -268,7 +756,7 @@ export const buildAllSubtitleTracks = (list) => {
 
   for (const srv of list) {
     if (!srv.subtitles?.length) continue;
-    const isDub = srv.type === 'dub' || (srv.name || '').toLowerCase().includes('dub');
+    const isDub = srv.type === 'dub' || srv.type === 'hindi' || (srv.name || '').toLowerCase().includes('dub') || (srv.name || '').toLowerCase().includes('hindi');
     const priority = getServerPriority(srv.name, isDub);
 
     for (const sub of srv.subtitles) {
@@ -304,90 +792,394 @@ export const buildAllSubtitleTracks = (list) => {
       if (aIsForced && !bIsForced) return 1;
       return a.priority - b.priority;
     });
-    const best = candidates[0];
-    const sub = best.sub;
 
-    // Build a clean human-readable label: capitalize properly
-    let displayLabel = sub.label
-      ? sub.label.replace(/\b\w/g, c => c.toUpperCase())
-      : lang.replace(/\b\w/g, c => c.toUpperCase());
-    if (lang === 'english') {
-      displayLabel = 'English';
-    } else if (lang === 'english (signs & songs)') {
-      displayLabel = 'English (Signs & Songs)';
-    } else if (lang === 'english (forced)') {
-      displayLabel = 'English (Forced)';
-    }
-
-    tracks.push({
-      id: idCounter++,
-      label: displayLabel,
-      file: sub.file,
-      referer: sub.referer || '',
-      default: lang === 'english' ? true : (lang.includes('forced') ? false : !!sub.default),
-      alternatives: candidates.map(c => ({
-        file: c.sub.file,
-        referer: c.sub.referer || '',
-        serverName: c.serverName,
-        label: displayLabel,
-      }))
+    // Deduplicate candidates that have the exact same file URL
+    const seenUrls = new Set();
+    const distinctCandidates = candidates.filter(c => {
+      const u = (c.sub.file || '').trim();
+      if (!u || seenUrls.has(u)) return false;
+      seenUrls.add(u);
+      return true;
     });
+
+    if (lang === 'english') {
+      // ⚡ STRICT LIMIT: Exactly TWO English dialogue options (Primary & Alternative)
+      const primaryCandidate = distinctCandidates[0] || candidates[0];
+      if (primaryCandidate) {
+        const remaining = distinctCandidates.slice(1);
+        tracks.push({
+          id: idCounter++,
+          label: 'English',
+          file: primaryCandidate.sub.file,
+          referer: primaryCandidate.sub.referer || '',
+          default: true,
+          serverName: primaryCandidate.serverName,
+          alternatives: remaining.map(c => ({
+            file: c.sub.file,
+            referer: c.sub.referer || '',
+            serverName: c.serverName,
+            label: 'English',
+          })),
+        });
+
+        if (remaining.length > 0) {
+          const altCandidate = remaining[0];
+          tracks.push({
+            id: idCounter++,
+            label: 'English (Alternative)',
+            file: altCandidate.sub.file,
+            referer: altCandidate.sub.referer || '',
+            default: false,
+            serverName: altCandidate.serverName,
+            alternatives: [primaryCandidate, ...remaining.slice(1)].map(c => ({
+              file: c.sub.file,
+              referer: c.sub.referer || '',
+              serverName: c.serverName,
+              label: 'English (Alternative)',
+            })),
+          });
+        }
+      }
+    } else {
+      const best = distinctCandidates[0] || candidates[0];
+      const sub = best.sub;
+      let displayLabel = sub.label
+        ? sub.label.replace(/\b\w/g, c => c.toUpperCase())
+        : lang.replace(/\b\w/g, c => c.toUpperCase());
+      if (lang === 'english (signs & songs)') {
+        displayLabel = 'English (Signs & Songs)';
+      } else if (lang === 'english (forced)') {
+        displayLabel = 'English (Forced)';
+      }
+      tracks.push({
+        id: idCounter++,
+        label: displayLabel,
+        file: sub.file,
+        referer: sub.referer || '',
+        default: false,
+        serverName: best.serverName,
+      });
+    }
   }
 
   return tracks;
 };
 
+/**
+ * Prepares dual subtitle tracks for download:
+ * - Eng 1: Full dialogue English subtitle (originating from SUB / Japanese audio)
+ * - Eng 2: Signs & Songs / CC English subtitle (originating from DUB / English audio)
+ *
+ * Guarantees that both tracks are preserved, labeled 'Eng 1' and 'Eng 2',
+ * and passed cleanly into OfflineDownloader and AniPlayer.
+ */
+export const buildDualDownloadSubtitles = ({
+  currentSubtitles = [],
+  currentServer = null,
+  allServers = [],
+  cachedSubtitles = []
+}) => {
+  const pool = [];
+  const seenUrls = new Set();
+
+  const addTrack = (track, srcServerType = '', serverName = '') => {
+    if (!track) return;
+    const url = track.file || track.url || (typeof track === 'string' ? track : '');
+    if (!url || typeof url !== 'string' || seenUrls.has(url)) return;
+    const lblLow = `${track.label || ''} ${track.lang || ''} ${track.name || ''}`.toLowerCase();
+    const urlLow = url.toLowerCase();
+    if (urlLow.includes('thumbnails.vtt') || lblLow.includes('thumbnail') || lblLow.includes('sprite')) return;
+    seenUrls.add(url);
+    pool.push({
+      ...track,
+      url,
+      file: url,
+      referer: track.referer || currentServer?.referer || '',
+      srcServerType: srcServerType || track.srcServerType || '',
+      serverName: serverName || track.serverName || ''
+    });
+  };
+
+  // 1. Add current server / resolved subtitles
+  if (Array.isArray(currentSubtitles)) {
+    for (const t of currentSubtitles) addTrack(t, currentServer?.type || 'sub', currentServer?.name);
+  }
+  if (currentServer?.subtitles && Array.isArray(currentServer.subtitles)) {
+    for (const t of currentServer.subtitles) addTrack(t, currentServer.type || 'sub', currentServer.name);
+  }
+
+  // 2. Add subtitles from all other servers discovered for this episode
+  if (Array.isArray(allServers)) {
+    for (const s of allServers) {
+      if (Array.isArray(s.subtitles)) {
+        for (const t of s.subtitles) addTrack(t, s.type || 'sub', s.name);
+      }
+    }
+  }
+
+  // 3. Add cached episode subtitles
+  if (Array.isArray(cachedSubtitles)) {
+    for (const t of cachedSubtitles) addTrack(t, 'cached', 'Cache');
+  }
+
+  const isSignsOrDubTrack = (track) => {
+    const raw = `${track.label || ''} ${track.lang || ''} ${track.name || ''}`.toLowerCase();
+    const f = (track.url || track.file || '').toLowerCase();
+    if (raw.includes('sign') || raw.includes('song') || raw.includes('s&s') || raw.includes('cc') || raw.includes('forced') || raw.includes('eng 2') || raw.includes('eng2')) {
+      return true;
+    }
+    if (/signs?[\._\-]/i.test(f) || /forced[\._\-]/i.test(f)) {
+      return true;
+    }
+    if (track.srcServerType === 'dub' && (raw.includes('sign') || raw.includes('song') || raw.includes('s&s'))) {
+      return true;
+    }
+    return false;
+  };
+
+  const isEnglishTrack = (track) => {
+    const raw = `${track.label || ''} ${track.lang || ''} ${track.name || ''}`.toLowerCase();
+    const f = (track.url || track.file || '').toLowerCase();
+    if (raw.includes('english') || raw.includes('eng') || raw.startsWith('en') || !raw) return true;
+    if (f.includes('/en.') || f.includes('_eng') || f.includes('english')) return true;
+    return false;
+  };
+
+  let eng1 = null; // Full dialogue / SUB
+  let eng2 = null; // Signs & Songs / DUB / CC
+
+  // Pass 1: Find dedicated Signs & Songs / CC / DUB track for Eng 2
+  for (const t of pool) {
+    if (isEnglishTrack(t) && isSignsOrDubTrack(t)) {
+      eng2 = t;
+      break;
+    }
+  }
+
+  // Pass 2: Find dedicated Dialogue / SUB track for Eng 1 (English, not signs/songs)
+  for (const t of pool) {
+    if (isEnglishTrack(t) && !isSignsOrDubTrack(t)) {
+      // Prefer tracks from SUB servers
+      if (!eng1 || (t.srcServerType === 'sub' && eng1.srcServerType !== 'sub')) {
+        eng1 = t;
+      }
+    }
+  }
+
+  // Pass 3: If eng2 is still null, look for a second distinct English track in pool
+  if (!eng2) {
+    for (const t of pool) {
+      if (isEnglishTrack(t)) {
+        const u = t.url || t.file;
+        const u1 = eng1 ? (eng1.url || eng1.file) : null;
+        if (u && u !== u1) {
+          eng2 = t;
+          break;
+        }
+      }
+    }
+  }
+
+  // Pass 4: Fallback for eng1 if not found
+  if (!eng1) {
+    for (const t of pool) {
+      if (isEnglishTrack(t)) {
+        eng1 = t;
+        break;
+      }
+    }
+    if (!eng1 && pool.length > 0) {
+      eng1 = pool[0];
+    }
+  }
+
+  const result = [];
+  if (eng1) {
+    result.push({
+      ...eng1,
+      label: 'Eng 1',
+      lang: 'Eng 1',
+      rawLabel: 'Eng 1',
+      subType: 'dialogue'
+    });
+  }
+  if (eng2 && (eng2.url || eng2.file) !== (eng1?.url || eng1?.file)) {
+    result.push({
+      ...eng2,
+      label: 'Eng 2',
+      lang: 'Eng 2',
+      rawLabel: 'Eng 2',
+      subType: 'signs'
+    });
+  }
+
+  // If other non-English languages exist (e.g. Spanish, French), append them
+  for (const t of pool) {
+    if (!isEnglishTrack(t)) {
+      const u = t.url || t.file;
+      if (u !== eng1?.url && u !== eng2?.url) {
+        result.push(t);
+      }
+    }
+  }
+
+  return result.length > 0 ? result : (currentSubtitles || []);
+};
 
 /**
- * Parses qualities from an HLS master playlist URL and its content
+ * Normalizes video dimensions to standard consumer resolution labels.
+ * Handles standard 16:9, classic 4:3, and cinematic 2.35:1 ultrawide formats
+ * (e.g. 1920x816 -> 1080p, 1280x544 -> 720p, 854x360 -> 480p).
  */
+export function normalizeResolutionLabel(width = 0, height = 0) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+
+  // 4K (2160p)
+  if (w >= 3600 || h >= 2000) return '2160p';
+  // 2K / QHD (1440p)
+  if (w >= 2400 || h >= 1300) return '1440p';
+  // Full HD (1080p): standard 1920x1080, cinematic 1920x800-816, 4:3 1440x1080
+  if (w >= 1600 || h >= 800) return '1080p';
+  // HD (720p): standard 1280x720, cinematic 1280x536-544, 4:3 960x720
+  if (w >= 1100 || h >= 650) return '720p';
+  // SD (480p): standard 854x480, cinematic 854x360-364, 4:3 640x480
+  if (w >= 700 || h >= 430) return '480p';
+  // 360p: standard 640x360, cinematic 640x272, 4:3 480x360
+  if (w >= 450 || h >= 240) return '360p';
+  // Fallback to raw height if available
+  if (h > 0) return `${h}p`;
+  return '';
+}
+
+/**
+ * Parses qualities from an HLS master playlist URL and its content.
+ * Returns variants ordered with exact width, height, bitrate, url, and hasSeparateAudio metadata.
+ */
+const _masterQualitiesCache = new Map(); // masterUrl -> { list, ts }
+
 export const parseMasterPlaylistQualities = async (masterUrl, playlistContent, referer) => {
   try {
-    const playlist = playlistContent || await fetchM3U8Playlist(masterUrl, referer);
+    if (!masterUrl) return [];
+    if (!playlistContent) {
+      const cached = _masterQualitiesCache.get(masterUrl);
+      if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+        return cached.list;
+      }
+    }
+
+    const playlist = playlistContent || await fetchM3U8Playlist(masterUrl, referer || masterUrl);
     if (!playlist) return [];
 
-    const lines = playlist.split('\n');
-    const qualities = [];
+    const lines = playlist.split(/\r?\n/);
+    const hasSeparateAudio = lines.some((l) => {
+      const t = l.trim();
+      return /^#EXT-X-MEDIA:/i.test(t) && /TYPE\s*=\s*AUDIO/i.test(t) && /\bURI\s*=/i.test(t);
+    });
+
+    const byName = new Map();
     const base = masterUrl.substring(0, masterUrl.lastIndexOf('/') + 1);
 
     let masterQuery = '';
     try {
       const u = new URL(masterUrl);
       masterQuery = u.search;
-    } catch (_) {}
+    } catch (_) { }
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (line.includes('#EXT-X-STREAM-INF')) {
-        const resMatch = line.match(/RESOLUTION=\d+x(\d+)/);
-        let name = 'Auto';
+        let name = '';
+        let width = 0;
+        let height = 0;
+        let bitrate = 0;
+
+        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
         if (resMatch) {
-          const h = parseInt(resMatch[1]);
-          if (h >= 1080) name = '1080p';
-          else if (h >= 720) name = '720p';
-          else if (h >= 480) name = '480p';
-          else name = '360p';
+          width = parseInt(resMatch[1], 10) || 0;
+          height = parseInt(resMatch[2], 10) || 0;
         }
+        const bwMatch = line.match(/(?:^|[,:])BANDWIDTH=(\d+)/i) || line.match(/AVERAGE-BANDWIDTH=(\d+)/i);
+        if (bwMatch) {
+          bitrate = parseInt(bwMatch[1], 10) || 0;
+        }
+
+        if (width > 0 || height > 0) {
+          name = normalizeResolutionLabel(width, height) || (height > 0 ? `${height}p` : 'HD');
+        } else {
+          const nameMatch = line.match(/NAME="?([^",\s]+)"?/i);
+          if (nameMatch) {
+            const nm = nameMatch[1].trim();
+            const pMatch = nm.match(/(\d{3,4})p?/i);
+            if (pMatch) {
+              const num = parseInt(pMatch[1], 10);
+              if ([240, 360, 480, 720, 1080, 1440, 2160].includes(num)) {
+                name = `${num}p`;
+                height = num;
+              }
+            }
+          }
+        }
+        if (!name && bitrate > 0) {
+          const kbps = Math.round(bitrate / 1000);
+          if (kbps >= 4000) { name = '1080p'; height = 1080; }
+          else if (kbps >= 1800) { name = '720p'; height = 720; }
+          else if (kbps >= 700) { name = '480p'; height = 480; }
+          else if (kbps >= 250) { name = '360p'; height = 360; }
+        }
+        if (!name) name = 'HD';
+        if (!height) height = parseInt(name, 10) || 0;
+        if (!width && height > 0) width = Math.round((height * 16) / 9);
 
         let urlLine = '';
         for (let j = i + 1; j < lines.length; j++) {
-          if (lines[j].trim() && !lines[j].startsWith('#')) {
-            urlLine = lines[j].trim();
+          const candidate = lines[j].trim();
+          if (candidate && !candidate.startsWith('#')) {
+            urlLine = candidate;
             break;
           }
         }
 
         if (urlLine) {
-          let absoluteUrl = urlLine.startsWith('http')
-            ? urlLine
-            : (urlLine.startsWith('/') ? new URL(masterUrl).origin + urlLine : base + urlLine);
+          let absoluteUrl = urlLine;
+          if (!/^https?:\/\//i.test(urlLine)) {
+            try {
+              absoluteUrl = new URL(urlLine, masterUrl).href;
+            } catch (_) {
+              absoluteUrl = urlLine.startsWith('/') ? base + urlLine.slice(1) : base + urlLine;
+            }
+          }
 
           if (masterQuery && !absoluteUrl.includes('?')) {
             absoluteUrl += masterQuery;
           }
-          qualities.push({ name, url: absoluteUrl });
+
+          const existing = byName.get(name);
+          if (!existing || bitrate > existing.bitrate) {
+            byName.set(name, {
+              name,
+              url: absoluteUrl,
+              masterUrl,
+              width,
+              height,
+              bitrate,
+              hasSeparateAudio,
+            });
+          }
         }
       }
+    }
+
+    const qualities = Array.from(byName.values()).sort(
+      (a, b) => (b.height - a.height) || (b.bitrate - a.bitrate)
+    );
+    Object.defineProperty(qualities, 'hasSeparateAudio', {
+      value: hasSeparateAudio,
+      enumerable: false,
+      configurable: true,
+    });
+    if (qualities.length > 0) {
+      _masterQualitiesCache.set(masterUrl, { list: qualities, ts: Date.now() });
     }
     return qualities;
   } catch (e) {
@@ -417,9 +1209,9 @@ export const validateM3U8 = async (m3u8Url, referer) => {
             try {
               const u = new URL(m3u8Url);
               if (u.search && !varUrl.includes('?')) varUrl += u.search;
-            } catch (_) {}
+            } catch (_) { }
           }
-          try { mediaPlaylist = await fetchM3U8Playlist(varUrl, referer); } catch {}
+          try { mediaPlaylist = await fetchM3U8Playlist(varUrl, referer); } catch { }
           break;
         }
       }
@@ -436,3 +1228,256 @@ export const validateM3U8 = async (m3u8Url, referer) => {
     return -1;
   }
 };
+
+/**
+ * Retrieve persisted DUB availability for an anime from localStorage (true | false | null)
+ * @param {string|number} animeId
+ * @returns {boolean|null}
+ */
+export function getStoredAnimeDubStatus(animeId) {
+  if (!animeId) return null;
+  try {
+    const val = localStorage.getItem(`anime_has_dub_${animeId}`);
+    if (val === 'true') return true;
+    if (val === 'false') return false;
+  } catch (_) { }
+  return null;
+}
+
+/**
+ * Persist DUB availability for an anime to localStorage
+ * @param {string|number} animeId
+ * @param {boolean} hasDub
+ */
+export function saveStoredAnimeDubStatus(animeId, hasDub) {
+  if (!animeId || typeof hasDub !== 'boolean') return;
+  _dubQuickCache.set(String(animeId), hasDub);
+  try {
+    localStorage.setItem(`anime_has_dub_${animeId}`, String(hasDub));
+  } catch (_) { }
+}
+
+const animeEpisodeDubMapCache = new Map(); // animeId -> Map<number, boolean>
+
+/**
+ * Retrieve whether a SPECIFIC episode of an anime has English Dub.
+ * @param {string|number} animeId
+ * @param {number|string} episode
+ * @returns {boolean|null} true if Dub available, false if Dub NOT available, null if unknown
+ */
+export function getEpisodeDubAvailability(animeId, episode) {
+  if (!animeId || !episode) return null;
+  const aid = String(animeId);
+  const epNum = Number(episode);
+  if (isNaN(epNum) || epNum <= 0) return null;
+
+  // 1. Check in-memory map
+  if (animeEpisodeDubMapCache.has(aid)) {
+    const map = animeEpisodeDubMapCache.get(aid);
+    if (map.has(epNum)) return map.get(epNum);
+  }
+
+  // 2. Check cached episode servers FIRST (authoritative ground truth)
+  try {
+    const rawCache = localStorage.getItem(`stream_v32_cache_${aid}-${epNum}`) || localStorage.getItem(`stream_v28_cache_${aid}-${epNum}`) || localStorage.getItem(`stream_v27_cache_${aid}-${epNum}`);
+    if (rawCache) {
+      const parsed = JSON.parse(rawCache);
+      const srvs = parsed?.data?.servers;
+      if (Array.isArray(srvs) && srvs.length > 0 && !parsed.data?.isPartial) {
+        const has = srvs.some(s => s.type === 'dub' && !isHindiServer(s) && !s.name?.toLowerCase().includes('hindi'));
+        setEpisodeDubAvailability(aid, epNum, has);
+        return has;
+      }
+    }
+  } catch (_) { }
+
+  // 3. Check persistent localStorage map
+  try {
+    const raw = localStorage.getItem(`anime_ep_dub_map_${aid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed[epNum] === 'boolean') {
+        if (!animeEpisodeDubMapCache.has(aid)) animeEpisodeDubMapCache.set(aid, new Map());
+        animeEpisodeDubMapCache.get(aid).set(epNum, parsed[epNum]);
+        return parsed[epNum];
+      }
+    }
+  } catch (_) { }
+
+  return null;
+}
+
+/**
+ * Store whether a SPECIFIC episode has English Dub.
+ * @param {string|number} animeId
+ * @param {number|string} episode
+ * @param {boolean} hasDub
+ */
+export function setEpisodeDubAvailability(animeId, episode, hasDub) {
+  if (!animeId || !episode || typeof hasDub !== 'boolean') return;
+  const aid = String(animeId);
+  const epNum = Number(episode);
+  if (isNaN(epNum) || epNum <= 0) return;
+
+  if (!animeEpisodeDubMapCache.has(aid)) {
+    animeEpisodeDubMapCache.set(aid, new Map());
+  }
+  const epMap = animeEpisodeDubMapCache.get(aid);
+  if (epMap.get(epNum) === hasDub) return; // No change
+  epMap.set(epNum, hasDub);
+
+  try {
+    const raw = localStorage.getItem(`anime_ep_dub_map_${aid}`);
+    const obj = raw ? JSON.parse(raw) : {};
+    obj[epNum] = hasDub;
+    localStorage.setItem(`anime_ep_dub_map_${aid}`, JSON.stringify(obj));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('anime:ep_dub_updated', { detail: { animeId: aid, episode: epNum, hasDub } }));
+    }
+  } catch (_) { }
+}
+
+/**
+ * Parses AniKoto episode list HTML and bulk-records per-episode DUB availability.
+ * AniKoto embeds `data-num="N"` and `data-dub="0"` or `data-dub="1"` for every episode.
+ */
+export function recordAnimeEpisodeListDubs(animeId, epsHtml) {
+  if (!animeId || !epsHtml || typeof epsHtml !== 'string') return;
+  const aid = String(animeId);
+  if (!animeEpisodeDubMapCache.has(aid)) {
+    animeEpisodeDubMapCache.set(aid, new Map());
+  }
+  const epMap = animeEpisodeDubMapCache.get(aid);
+  let updated = false;
+
+  const re = /data-num="(\d+)"[^>]*data-dub="([01])"|data-dub="([01])"[^>]*data-num="(\d+)"/g;
+  let m;
+  while ((m = re.exec(epsHtml)) !== null) {
+    const epNum = Number(m[1] || m[4]);
+    const dubFlag = m[2] || m[3];
+    if (!isNaN(epNum) && epNum > 0 && dubFlag !== undefined) {
+      const hasDub = dubFlag === '1';
+      epMap.set(epNum, hasDub);
+      updated = true;
+    }
+  }
+
+  if (updated) {
+    try {
+      const raw = localStorage.getItem(`anime_ep_dub_map_${aid}`);
+      const obj = raw ? JSON.parse(raw) : {};
+      for (const [k, v] of epMap.entries()) {
+        obj[k] = v;
+      }
+      localStorage.setItem(`anime_ep_dub_map_${aid}`, JSON.stringify(obj));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('anime:ep_dub_updated', { detail: { animeId: aid } }));
+      }
+    } catch (_) { }
+  }
+}
+
+/**
+ * Check if an anime has DUB by inspecting persistent storage or cached stream servers
+ * @param {object} anime
+ * @param {number|string} [targetEp]
+ * @returns {boolean|null}
+ */
+const _dubQuickCache = new Map();
+let _streamCacheBasesSet = null;
+
+function getStreamCacheBaseSet() {
+  if (_streamCacheBasesSet !== null) return _streamCacheBasesSet;
+  const set = new Set();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const len = localStorage.length || 0;
+      for (let i = 0; i < len; i++) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        let rest = null;
+        if (k.startsWith('stream_v32_cache_')) rest = k.slice(17);
+        else if (k.startsWith('stream_v28_cache_')) rest = k.slice(17);
+        else if (k.startsWith('stream_v27_cache_')) rest = k.slice(17);
+        else if (k.startsWith('stream_v26_cache_')) rest = k.slice(17);
+        if (rest) {
+          const dash = rest.lastIndexOf('-');
+          set.add(dash > 0 ? rest.slice(0, dash) : rest);
+        }
+      }
+    }
+  } catch (_) {}
+  _streamCacheBasesSet = set;
+  return set;
+}
+
+export function noteStreamCacheBase(animeOrKey) {
+  if (!animeOrKey) return;
+  const set = getStreamCacheBaseSet();
+  if (typeof animeOrKey === 'object') {
+    const baseKey = animeOrKey.id || animeOrKey.idMal || animeOrKey.title?.romaji;
+    if (baseKey != null) set.add(String(baseKey));
+    if (animeOrKey.id != null) _dubQuickCache.delete(String(animeOrKey.id));
+  } else {
+    set.add(String(animeOrKey));
+  }
+}
+
+export function hasStreamCacheForBase(baseKey) {
+  if (baseKey == null) return false;
+  return getStreamCacheBaseSet().has(String(baseKey));
+}
+
+export function checkAnimeDubFromCache(anime, targetEp = 1) {
+  if (!anime?.id) return null;
+  const cacheId = String(anime.id);
+  if (_dubQuickCache.has(cacheId)) return _dubQuickCache.get(cacheId);
+  if (typeof anime._hasDub === 'boolean' && (targetEp == null || Number(targetEp) <= 1)) {
+    return anime._hasDub;
+  }
+
+  const stored = getStoredAnimeDubStatus(anime.id);
+  if (stored !== null) {
+    _dubQuickCache.set(cacheId, stored);
+    return stored;
+  }
+
+  const baseKey = anime.id || anime.idMal || anime.title?.romaji || 'unknown';
+  if (!getStreamCacheBaseSet().has(String(baseKey))) {
+    return null;
+  }
+  const eps = [Number(targetEp) || 1, 1, 2, 3];
+  for (const ep of eps) {
+    if (!ep || ep <= 0) continue;
+    try {
+      const raw = localStorage.getItem(`stream_v32_cache_${baseKey}-${ep}`) || localStorage.getItem(`stream_v28_cache_${baseKey}-${ep}`) || localStorage.getItem(`stream_v27_cache_${baseKey}-${ep}`) || localStorage.getItem(`stream_v26_cache_${baseKey}-${ep}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const srvs = parsed?.data?.servers;
+        if (Array.isArray(srvs) && srvs.length > 0) {
+          const has = srvs.some(s => s.type === 'dub' || (s.name || '').toLowerCase().includes('dub'));
+          saveStoredAnimeDubStatus(anime.id, has);
+          _dubQuickCache.set(cacheId, has);
+          return has;
+        }
+      }
+    } catch (_) { }
+  }
+  _dubQuickCache.set(cacheId, null);
+  return null;
+}
+
+export function stampAnimeDubFlags(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || typeof item !== 'object' || !item.id) continue;
+    if (typeof item._hasDub === 'boolean') continue;
+    try {
+      if (!Object.isFrozen(item)) {
+        item._hasDub = checkAnimeDubFromCache(item, 1) === true;
+      }
+    } catch (_) {}
+  }
+  return items;
+}

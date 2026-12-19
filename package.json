@@ -1,62 +1,117 @@
 {
-  "name": "anilab",
-  "private": true,
-  "version": "1.6.1",
-  "type": "module",
-  "scripts": {
-    "dev": "concurrently --names \"VITE,PROXY\" --prefix-colors \"cyan,magenta\" \"node --insecure-http-parser ./node_modules/vite/bin/vite.js --host\" \"node --insecure-http-parser server/proxy.mjs\"",
-    "dev:py": "concurrently --names \"VITE,PY_PROXY\" --prefix-colors \"cyan,blue\" \"vite --host\" \"python -m uvicorn app.main:app --app-dir my-anime-api --port 4000 --reload\"",
-    "proxy": "node --insecure-http-parser server/proxy.mjs",
-    "build": "vite build",
-    "build:prod": "vite build --mode production",
-    "build:local": "vite build --mode local",
-    "start": "node --insecure-http-parser server/proxy.mjs",
-    "lint": "oxlint",
-    "preview": "vite preview",
-    "apk": "powershell -ExecutionPolicy Bypass -File ./build_apk.ps1"
-  },
+  "name": "anilab-native",
+  "version": "5.0.0",
+  "description": "AniPlay — Native 120Hz Android Anime Client",
+  "author": "AniPlay",
+  "main": "index.js",
   "dependencies": {
-    "@capacitor/android": "^8.4.1",
-    "@capacitor/app": "^8.1.0",
-    "@capacitor/cli": "^8.4.1",
-    "@capacitor/core": "^8.4.1",
-    "@capacitor/local-notifications": "^8.3.1",
-    "@capacitor/preferences": "^8.0.1",
-    "@capacitor/push-notifications": "^8.1.2",
-    "@capacitor/screen-orientation": "^8.0.1",
-    "@capacitor/status-bar": "^8.0.2",
-    "@capgo/capacitor-updater": "^8.50.2",
-    "@consumet/extensions": "^1.8.8",
-    "@gsap/react": "^2.1.2",
-    "@supabase/supabase-js": "^2.110.1",
-    "@tanstack/react-virtual": "^3.14.10",
-    "axios": "^1.18.1",
-    "better-sqlite3": "^12.11.1",
-    "got-scraping": "^4.2.1",
-    "gsap": "^3.15.0",
-    "hls.js": "^1.6.16",
-    "lenis": "^1.3.26",
-    "lucide-react": "^1.21.0",
-    "motion": "^13.1.1",
-    "pg": "^8.22.0",
-    "playwright": "^1.61.1",
-    "playwright-extra": "^4.3.6",
-    "puppeteer-core": "^25.2.1",
-    "puppeteer-extra": "^3.3.6",
-    "puppeteer-extra-plugin-stealth": "^2.11.2",
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7",
-    "react-router-dom": "^7.18.0",
-    "undici": "^8.5.0",
-    "vaul": "^1.1.2"
+    "@expo-google-fonts/outfit": "^0.4.3",
+    "@expo-google-fonts/plus-jakarta-sans": "^0.4.2",
+    "@expo/metro-runtime": "~58.0.17",
+    "@gorhom/bottom-sheet": "^5.2.14",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "@react-navigation/bottom-tabs": "^7.22.0",
+    "@react-navigation/native": "^7.5.2",
+    "@react-navigation/native-stack": "^7.21.1",
+    "@shopify/flash-list": "2.3.2",
+    "@supabase/supabase-js": "^2.119.2",
+    "axios": "^1.21.1",
+    "crypto-js": "^4.2.0",
+    "expo": "~58.0.26",
+    "expo-blur": "~58.0.6",
+    "expo-font": "~58.0.12",
+    "expo-haptics": "~58.0.8",
+    "expo-image": "~58.0.18",
+    "expo-linear-gradient": "~58.0.4",
+    "expo-navigation-bar": "~58.0.4",
+    "expo-splash-screen": "~58.0.15",
+    "expo-status-bar": "~58.0.5",
+    "expo-system-ui": "~58.0.7",
+    "expo-video": "~58.0.14",
+    "hls.js": "^1.7.5",
+    "lucide-react-native": "^1.79.0",
+    "react": "19.3.0",
+    "react-dom": "^19.3.0",
+    "react-native": "0.88.1",
+    "react-native-gesture-handler": "~3.3.0",
+    "react-native-pulsar": "^1.7.0",
+    "react-native-reanimated": "4.7.1",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.30.1",
+    "react-native-svg": "15.16.0",
+    "react-native-url-polyfill": "^4.0.0",
+    "react-native-web": "^0.21.4"
+  },
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "web:build": "expo export --platform web --clear",
+    "desktop": "electron electron/main.js",
+    "desktop:build": "npm run web:build && electron-builder --win --x64",
+    "postinstall": "node scripts/patch-expo-video.js && node scripts/patch-rnscreens.js",
+    "lint": "expo lint"
+  },
+  "private": true,
+  "build": {
+    "appId": "com.aniplay.desktop",
+    "productName": "AniPlay",
+    "npmRebuild": false,
+    "extraMetadata": {
+      "main": "electron/main.js"
+    },
+    "directories": {
+      "output": "release-win"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "assets/icon.png",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "AniPlay",
+      "artifactName": "AniPlay-Windows-${version}-${arch}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "AniPlay-Windows-${version}-${arch}-Portable.${ext}"
+    }
+  },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "buildFromSource": [
+          "expo-video"
+        ]
+      }
+    }
   },
   "devDependencies": {
-    "@capacitor/assets": "^3.0.5",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.2",
-    "concurrently": "^10.0.3",
-    "oxlint": "^1.69.0",
-    "vite": "^8.1.0"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "eslint": "^9.0.0",
+    "eslint-config-expo": "~58.0.4"
   }
 }

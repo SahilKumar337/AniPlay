@@ -1,4 +1,4 @@
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '../utils/nativeHttp.js';
 
 const isCapacitorApp = typeof window !== 'undefined' && (
   Capacitor.isNativePlatform() || 

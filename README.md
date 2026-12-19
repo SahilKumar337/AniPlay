@@ -59,3 +59,13 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 
 * Watchlist, progress, settings, and playback history stay cached locally on your device via C++ JSI storage, with optional cloud sync only when you choose to sign into a Supabase account.
 * Anonymous CDN health metrics contain no personal identifiers and are used solely to prioritize reliable video servers.
+---
+
+## 🧑‍💻 Building from Source
+
+```bash
+npm install
+cp .env.example .env
+# Android User Release APK:
+cd android && ./gradlew assembleUserRelease
+```

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+  <!-- Play mark centered cleanly -->
+  <path
+      android:fillColor="#FFFFFF"
+      android:pathData="M41.5,35.2C39.2,33.9 36.2,35.5 36.2,38.2V69.8C36.2,72.5 39.2,74.1 41.5,72.8L69.4,57.0C71.7,55.7 71.7,52.3 69.4,51.0L41.5,35.2Z"/>
+  <!-- Gold/Emerald Admin Shield Corner Indicator inside safe zone -->
+  <path
+      android:fillColor="#10B981"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.6"
+      android:pathData="M67,29L75,26L83,29V36C83,41.6 79.4,46.4 75,48.2C70.6,46.4 67,41.6 67,36V29Z"/>
+  <path
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="2.1"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:pathData="M71.5,37.2L74.2,39.9L78.8,34.4"/>
+</vector>

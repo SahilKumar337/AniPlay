@@ -1,0 +1,63 @@
+# AniPlay-Native ART Baseline Profile Rules
+# AOT-compiles startup, React Native Fabric UI, Reanimated worklets, Glide/ExpoImage,
+# ExpoVideo/Media3 playback, OkHttp HTTP/2 transport, and AniPlay native bridge hot paths.
+
+# ── AniPlay Application & Native Modules ──────────────────────────────────────
+HSPLcom/aniplay/aniplay/**;->**(**)**
+Lcom/aniplay/aniplay/MainActivity;
+Lcom/aniplay/aniplay/MainApplication;
+Lcom/aniplay/aniplay/AniPlayNativeModule;
+Lcom/aniplay/aniplay/AniPlayBlurSourceView;
+Lcom/aniplay/aniplay/AniPlayScopedBlurView;
+Lcom/aniplay/aniplay/AniPlayTabSceneView;
+Lcom/aniplay/aniplay/AniPlayHeroPagerView;
+Lcom/aniplay/aniplay/AniPlayHeroPagerViewManager;
+Lcom/aniplay/aniplay/ScopedBlurApi31Renderer;
+
+# ── AndroidX Physics Springs, Lifecycle, RecyclerView & WindowInsets ──────────
+HSPLandroidx/dynamicanimation/animation/**;->**(**)**
+HSPLandroidx/core/view/**;->**(**)**
+HSPLandroidx/fragment/app/**;->**(**)**
+HSPLandroidx/recyclerview/widget/**;->**(**)**
+
+# ── React Native Fabric, Bridge, Hermes & Networking ──────────────────────────
+HSPLcom/facebook/react/fabric/**;->**(**)**
+HSPLcom/facebook/react/runtime/**;->**(**)**
+HSPLcom/facebook/react/bridge/**;->**(**)**
+HSPLcom/facebook/react/uimanager/**;->**(**)**
+HSPLcom/facebook/react/views/scroll/**;->**(**)**
+HSPLcom/facebook/react/views/view/**;->**(**)**
+HSPLcom/facebook/react/views/text/**;->**(**)**
+HSPLcom/facebook/react/animated/**;->**(**)**
+HSPLcom/facebook/react/modules/network/**;->**(**)**
+HSPLcom/facebook/hermes/**;->**(**)**
+HSPLcom/facebook/jni/**;->**(**)**
+
+# ── Navigation, Gestures, Lists, BottomSheet, Reanimated, Worklets & SVG ──────
+HSPLcom/shopify/reactnative/flash_list/**;->**(**)**
+HSPLcom/swmansion/reanimated/**;->**(**)**
+HSPLcom/swmansion/worklets/**;->**(**)**
+HSPLcom/swmansion/gesturehandler/**;->**(**)**
+HSPLcom/swmansion/rnscreens/**;->**(**)**
+HSPLcom/horcrux/svg/**;->**(**)**
+HSPLcom/gorhom/bottomsheet/**;->**(**)**
+
+# ── Expo Modules (Image / Glide, Blur, LinearGradient & Video / Media3) ───────
+HSPLexpo/modules/kotlin/**;->**(**)**
+HSPLexpo/modules/image/**;->**(**)**
+HSPLexpo/modules/blur/**;->**(**)**
+HSPLexpo/modules/lineargradient/**;->**(**)**
+HSPLexpo/modules/video/**;->**(**)**
+HSPLcom/bumptech/glide/**;->**(**)**
+HSPLandroidx/media3/common/**;->**(**)**
+HSPLandroidx/media3/exoplayer/**;->**(**)**
+HSPLandroidx/media3/exoplayer/hls/**;->**(**)**
+HSPLandroidx/media3/exoplayer/video/**;->**(**)**
+HSPLandroidx/media3/exoplayer/audio/**;->**(**)**
+HSPLandroidx/media3/extractor/**;->**(**)**
+HSPLandroidx/media3/datasource/**;->**(**)**
+HSPLandroidx/media3/ui/**;->**(**)**
+
+# ── OkHttp HTTP/2 & Okio Buffers ──────────────────────────────────────────────
+HSPLokhttp3/**;->**(**)**
+HSPLokio/**;->**(**)**

@@ -1,55 +1,47 @@
-import { Capacitor } from '@capacitor/core';
-import { registerPlugin } from '@capacitor/core';
-import { LocalNotifications } from '@capacitor/local-notifications';
+import { PermissionsAndroid, Platform } from 'react-native';
 
-const IS_NATIVE = Capacitor.isNativePlatform();
-
-/**
- * Prompt for storage and notification permissions once on first app launch.
- */
 export async function requestInitialPermissions() {
-  if (!IS_NATIVE) return;
-  const alreadyAsked = localStorage.getItem('aniplay_initial_perms_asked');
-  if (alreadyAsked) return;
-  localStorage.setItem('aniplay_initial_perms_asked', 'true');
-
+  if (Platform.OS !== 'android') return true;
   try {
-    const OfflineDownloader = registerPlugin('OfflineDownloader');
-    await OfflineDownloader?.requestStoragePermissions?.().catch(() => {});
-  } catch (_) {}
+    const already = localStorage.getItem('aniplay_initial_perms_asked');
+    if (already) return true;
+    localStorage.setItem('aniplay_initial_perms_asked', 'true');
 
-  try {
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display !== 'granted') {
-      await LocalNotifications.requestPermissions().catch(() => {});
+    if (Platform.Version >= 33 && PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS) {
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => {});
+    }
+    if (Platform.Version < 30 && PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE) {
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE).catch(() => {});
     }
   } catch (_) {}
+  return true;
 }
 
-/**
- * On-demand check and prompt for storage permissions when user initiates a download.
- */
 export async function ensureStoragePermission() {
-  if (!IS_NATIVE) return true;
+  if (Platform.OS !== 'android') return true;
   try {
-    const OfflineDownloader = registerPlugin('OfflineDownloader');
-    const res = await OfflineDownloader?.requestStoragePermissions?.();
-    return res?.granted !== false;
+    if (Platform.Version < 30 && PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE) {
+      const granted = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE
+      );
+      return granted === PermissionsAndroid.RESULTS.GRANTED;
+    }
+    return true;
   } catch (_) {
     return true;
   }
 }
 
-/**
- * On-demand check and prompt for notification permissions when user enables alerts.
- */
 export async function ensureNotificationPermission() {
-  if (!IS_NATIVE) return true;
+  if (Platform.OS !== 'android') return true;
   try {
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display === 'granted') return true;
-    const req = await LocalNotifications.requestPermissions();
-    return req.display === 'granted';
+    if (Platform.Version >= 33 && PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS) {
+      const has = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+      if (has) return true;
+      const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+      return res === PermissionsAndroid.RESULTS.GRANTED;
+    }
+    return true;
   } catch (_) {
     return true;
   }

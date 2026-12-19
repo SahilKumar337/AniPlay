@@ -5,40 +5,56 @@
  * Used automatically ONLY when graphql.anilist.co experiences an outage or 503/network failure.
  */
 
-import offlineCatalog from '../data/offlineCatalog.json' with { type: 'json' };
+let _offlineCatalog = null;
+function getOfflineCatalog() {
+  if (!_offlineCatalog) {
+    try {
+      _offlineCatalog = require('../data/offlineCatalog.json');
+    } catch {
+      _offlineCatalog = {};
+    }
+  }
+  return _offlineCatalog;
+}
 
 const BASE = 'https://kitsu.io/api/edge';
 
-// Local cache index of known titles -> AniList IDs for instant cross-referencing
-const titleToAniListMap = new Map();
-const anilistToTitleMap = new Map();
+// Lazy index of known titles -> AniList IDs for instant cross-referencing (built on first Kitsu fallback call)
+let titleToAniListMap = null;
+let anilistToTitleMap = null;
 
-try {
-  const allPool = [
-    ...(offlineCatalog?.trending || []),
-    ...(offlineCatalog?.airing || []),
-    ...(offlineCatalog?.popularSeason || []),
-    ...(offlineCatalog?.topRated || []),
-    ...(offlineCatalog?.movies || []),
-    ...(offlineCatalog?.newReleases || []),
-  ];
-  allPool.forEach(a => {
-    if (a?.id) {
-      if (a.title?.romaji) {
-        titleToAniListMap.set(a.title.romaji.toLowerCase(), a.id);
-        anilistToTitleMap.set(a.id, a.title.romaji);
+function ensureKitsuIndex() {
+  if (titleToAniListMap && anilistToTitleMap) return;
+  titleToAniListMap = new Map();
+  anilistToTitleMap = new Map();
+  try {
+    const offlineCatalog = getOfflineCatalog();
+    const allPool = [
+      ...(offlineCatalog?.trending || []),
+      ...(offlineCatalog?.airing || []),
+      ...(offlineCatalog?.popularSeason || []),
+      ...(offlineCatalog?.topRated || []),
+      ...(offlineCatalog?.movies || []),
+      ...(offlineCatalog?.newReleases || []),
+    ];
+    allPool.forEach(a => {
+      if (a?.id) {
+        if (a.title?.romaji) {
+          titleToAniListMap.set(a.title.romaji.toLowerCase(), a.id);
+          anilistToTitleMap.set(a.id, a.title.romaji);
+        }
+        if (a.title?.english) {
+          titleToAniListMap.set(a.title.english.toLowerCase(), a.id);
+          if (!anilistToTitleMap.has(a.id)) anilistToTitleMap.set(a.id, a.title.english);
+        }
+        if (a.title?.userPreferred) {
+          titleToAniListMap.set(a.title.userPreferred.toLowerCase(), a.id);
+        }
+        (a.synonyms || []).forEach(s => titleToAniListMap.set(s.toLowerCase(), a.id));
       }
-      if (a.title?.english) {
-        titleToAniListMap.set(a.title.english.toLowerCase(), a.id);
-        if (!anilistToTitleMap.has(a.id)) anilistToTitleMap.set(a.id, a.title.english);
-      }
-      if (a.title?.userPreferred) {
-        titleToAniListMap.set(a.title.userPreferred.toLowerCase(), a.id);
-      }
-      (a.synonyms || []).forEach(s => titleToAniListMap.set(s.toLowerCase(), a.id));
-    }
-  });
-} catch (_) {}
+    });
+  } catch (_) {}
+}
 
 function parseKitsuMedia(item, mapDict = new Map()) {
   if (!item) return null;
@@ -65,6 +81,7 @@ function parseKitsuMedia(item, mapDict = new Map()) {
 
   // Cross-reference with offline catalog for authentic AniList ID if available
   if (!anilistId) {
+    ensureKitsuIndex();
     const matchedId = titleToAniListMap.get((english || '').toLowerCase()) ||
                       titleToAniListMap.get((romaji || '').toLowerCase()) ||
                       titleToAniListMap.get((canonical || '').toLowerCase());
@@ -89,13 +106,18 @@ function parseKitsuMedia(item, mapDict = new Map()) {
                  rawStatus === 'unreleased' ? 'NOT_YET_RELEASED' : 'FINISHED';
 
   // 5. Episodes & Ratings
-  const episodes = attrs.episodeCount || (status === 'RELEASING' ? 24 : 12);
+  const episodes = attrs.episodeCount || (status === 'RELEASING' ? null : 12);
   const rating = parseFloat(attrs.averageRating || '0');
   const averageScore = Math.round(rating);
 
+  const startParts = (attrs.startDate || '').split('-');
+  const startYear = startParts[0] ? parseInt(startParts[0], 10) : 2024;
+  const startMonth = startParts[1] ? parseInt(startParts[1], 10) : null;
+  const startDay = startParts[2] ? parseInt(startParts[2], 10) : null;
+
   return {
     id: finalId,
-    idMal: malId || finalId,
+    idMal: malId || null,
     title: {
       romaji: romaji || english,
       english: english || romaji,
@@ -116,9 +138,11 @@ function parseKitsuMedia(item, mapDict = new Map()) {
     status: status,
     format: subtype === 'MOVIE' ? 'MOVIE' : 'TV',
     startDate: {
-      year: attrs.startDate ? parseInt(attrs.startDate.split('-')[0], 10) : 2024
+      year: startYear,
+      month: startMonth,
+      day: startDay
     },
-    nextAiringEpisode: status === 'RELEASING' ? { episode: 1, airingAt: Math.floor(Date.now() / 1000) + 86400 } : null,
+    nextAiringEpisode: null,
     tags: []
   };
 }
@@ -184,7 +208,7 @@ export async function kitsuTrending(page = 1, perPage = 15) {
   } catch (e) {
     console.warn('[KitsuFallback] kitsuTrending failed:', e.message);
   }
-  return offlineCatalog?.trending || [];
+  return getOfflineCatalog()?.trending || [];
 }
 
 export async function kitsuAiring(page = 1, perPage = 15) {
@@ -201,7 +225,7 @@ export async function kitsuAiring(page = 1, perPage = 15) {
   } catch (e) {
     console.warn('[KitsuFallback] kitsuAiring failed:', e.message);
   }
-  return offlineCatalog?.airing || [];
+  return getOfflineCatalog()?.airing || [];
 }
 
 export async function kitsuTopRated(page = 1, perPage = 15) {
@@ -217,7 +241,7 @@ export async function kitsuTopRated(page = 1, perPage = 15) {
   } catch (e) {
     console.warn('[KitsuFallback] kitsuTopRated failed:', e.message);
   }
-  return offlineCatalog?.topRated || [];
+  return getOfflineCatalog()?.topRated || [];
 }
 
 export async function kitsuMovies(page = 1, perPage = 15) {
@@ -234,7 +258,7 @@ export async function kitsuMovies(page = 1, perPage = 15) {
   } catch (e) {
     console.warn('[KitsuFallback] kitsuMovies failed:', e.message);
   }
-  return offlineCatalog?.movies || [];
+  return getOfflineCatalog()?.movies || [];
 }
 
 export async function kitsuSearch(query, page = 1, perPage = 20) {
@@ -263,6 +287,7 @@ export async function kitsuSearch(query, page = 1, perPage = 20) {
   }
 
   // Fallback to searching in local offline catalog
+  const offlineCatalog = getOfflineCatalog();
   const q = (query || '').toLowerCase().trim();
   const allPool = [
     ...(offlineCatalog?.trending || []),
@@ -301,6 +326,7 @@ export async function kitsuAnimeDetail(id) {
     }
 
     // 3. Title-based lookup if mapped title known
+    ensureKitsuIndex();
     if (!item && anilistToTitleMap.has(numId)) {
       const title = anilistToTitleMap.get(numId);
       const searchList = await fetchKitsu('/anime', { 'filter[text]': title, 'page[limit]': 1 });

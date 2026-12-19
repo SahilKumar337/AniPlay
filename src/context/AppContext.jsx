@@ -1,1320 +1,1892 @@
-import { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { Preferences } from '@capacitor/preferences';
-import { App } from '@capacitor/app';
-import { supabase, fetchCloudWatchlist, syncCloudProgress, fetchUserProfile, updateCloudRecentlyViewed, updateCloudSettings, backupLocalDataOnUpdate } from '../api/supabase';
-import { getAnimesByIds } from '../api/anilist';
-import { triggerNativeBanner } from '../api/notifications';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { AppState, DeviceEventEmitter, View, Text, StyleSheet } from 'react-native';
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
+import { NativeGlassBackdrop, SpringPressable } from '../components/MotionPrimitives.jsx';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+  supabase,
+  getCloudUser,
+  fetchCloudWatchlist,
+  syncCloudProgress,
+  removeCloudWatchlistItem,
+  removeCloudWatchlistItems,
+  backupLocalDataOnUpdate,
+  fetchUserProfile,
+  updateCloudRecentlyViewed,
+  updateCloudSettings,
+} from '../api/supabase.js';
+import { getAnimeByIds } from '../api/anilist.js';
+import { subscribeUnreadCount, initNotifications } from '../api/notifications.js';
+import {
+  hydratePersistentStorage,
+  hydratePersistentStorageSync,
+  hasCompletedLegacyCapacitorMigration,
+  flushPersistentStorage,
+} from '../utils/rnPolyfills.js';
+import { downloadManager } from '../utils/DownloadManager.js';
+import { clearAllCachesAndSession } from '../utils/cache.js';
+import { hasSessionFetched, markSessionFetched } from '../utils/sessionMemory.js';
+import { schedulePostLaunchTask } from '../utils/transitionGate.js';
+import { hexToRgba, TYPE } from '../constants/theme.js';
 
+const ThemeAppContext = createContext(null);
+const PlaybackSettingsContext = createContext(null);
+const UnreadNotificationsContext = createContext(null);
+const AuthAppContext = createContext(null);
+const SyncStatusContext = createContext(false);
+const WatchlistStateContext = createContext(null);
+const WatchlistActionsContext = createContext(null);
+const FavoritesStateContext = createContext(null);
+const FavoritesActionsContext = createContext(null);
+const RecentStateContext = createContext(null);
+const RecentActionsContext = createContext(null);
+const BackupActionsContext = createContext(null);
+const CollectionsAppContext = createContext(null);
+const CommentLikesContext = createContext(null);
+const ProgressActionsContext = createContext(null);
 const AppContext = createContext(null);
 
-// Full anime metadata for local storage (covers My List, Favorites, History display needs)
-function minimizeAnime(anime) {
-  if (!anime) return null;
-  return {
-    id: anime.id,
-    title: { romaji: anime.title?.romaji, english: anime.title?.english, native: anime.title?.native },
-    coverImage: { large: anime.coverImage?.large, medium: anime.coverImage?.medium },
-    episodes: anime.episodes,
-    genres: anime.genres?.slice(0, 5),
-    averageScore: anime.averageScore,
-    status: anime.status,
-    season: anime.season,
-    seasonYear: anime.seasonYear,
-    format: anime.format,
-    // Required for getAiredEpisodeCount() to correctly report episode totals
-    // for currently-airing shows in Continue Watching. Without this, airing
-    // anime show "EP X / 1" instead of the correct aired count.
-    nextAiringEpisode: anime.nextAiringEpisode
-      ? { episode: anime.nextAiringEpisode.episode, timeUntilAiring: anime.nextAiringEpisode.timeUntilAiring }
-      : null,
-  };
+const passwordRecoveryListeners = new Set();
+export function subscribePasswordRecovery(listener) {
+  if (typeof listener !== 'function') return () => {};
+  passwordRecoveryListeners.add(listener);
+  return () => passwordRecoveryListeners.delete(listener);
 }
 
-// Ultra-minimal anime stub for Supabase cloud storage ONLY.
-// ~120 bytes vs ~450 bytes for minimizeAnime. Stores just enough for My List display
-// on a brand-new device. Episode progress (continue watching) is stored separately.
-function tinyMinimize(anime) {
-  if (!anime) return null;
-  return {
-    id: anime.id,
-    title: { romaji: anime.title?.romaji || anime.title?.english || anime.title?.native || '' },
-    coverImage: { medium: anime.coverImage?.medium || anime.coverImage?.large || '' },
-  };
+const toastListeners = new Set();
+function dispatchToast(msg, action = null) {
+  toastListeners.forEach(fn => fn({ message: msg, action }));
 }
 
+function ToastOverlay({ accentColor }) {
+  const insets = useSafeAreaInsets();
+  const topInset = insets.top > 0 ? insets.top + 6 : 16;
+  const [toastPayload, setToastPayload] = useState(null);
+  const [toastVisible, setToastVisible] = useState(false);
+  const toastTimer = useRef(null);
+  const visibleRef = useRef(false);
+  visibleRef.current = toastVisible;
 
-// ── Default Settings ────────────────────────────────────────────────────────
-const DEFAULT_SETTINGS = {
-  // Player
-  autoplay: true,
-  preferredServer: 'auto',       // 'auto' | 'neko' | 'anihd' | 'waveshd'
-  // Theme/UI
-  darkMode: true,
-  accentColor: '#7c3aed',        // hex color
-  compactCards: false,
-  // Subtitles
-  subtitleFontSize: 'medium',    // 'small' | 'medium' | 'large' | 'xlarge'
-  subtitleColor: '#ffffff',
-  subtitleBgOpacity: 0.5,        // 0 – 1
-  subtitlePosition: 'bottom',    // 'bottom' | 'top'
-  // Data
-  autoBackup: true,
-  downloadLocation: 'AniPlay',
-  // Adult / 18+ Content
-  adultMode: true,
-  updatedAt: 0,
-};
-
-export function AppProvider({ children }) {
-  const [watchlist, setWatchlist] = useState({});
-  const [favorites, setFavorites] = useState({});
-  const [recentlyViewed, setRecentlyViewed] = useState([]);
-  const [progress, setProgress] = useState({});
-  const [likedComments, setLikedComments] = useState([]);
-  const [loaded, setLoaded] = useState(false);
-  const [user, setUser] = useState(null);
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
-  // userProfile stub — fetched externally by Profile/AnimePage, kept here for context API compat
-  const userProfile = null;
-
-  // Refs to always hold the LATEST state values without stale closures
-  const watchlistRef      = useRef({});
-  const favoritesRef      = useRef({});
-  const progressRef       = useRef({});
-  const lastProgressSyncTimeRef = useRef({});
-  const settingsRef       = useRef(DEFAULT_SETTINGS);
-  const recentlyViewedRef = useRef([]);
-  const userRef           = useRef(null);  // stable user access for [] callbacks
-
-  useEffect(() => { watchlistRef.current      = watchlist;      }, [watchlist]);
-  useEffect(() => { favoritesRef.current      = favorites;      }, [favorites]);
-  useEffect(() => { progressRef.current       = progress;       }, [progress]);
-  useEffect(() => { settingsRef.current       = settings;       }, [settings]);
-  useEffect(() => { recentlyViewedRef.current = recentlyViewed; }, [recentlyViewed]);
-  useEffect(() => { userRef.current           = user;           }, [user]);
-
-  // ── Toast
-  const [toast, setToast] = useState({ msg: '', show: false });
-
-  const showToast = useCallback((msg) => {
-    setToast({ msg, show: true });
-    setTimeout(() => setToast({ msg: '', show: false }), 2500);
+  const toastProgress = useSharedValue(0);
+  const clearToast = useCallback(() => {
+    if (!visibleRef.current) {
+      setToastPayload(null);
+    }
   }, []);
 
-  // ── Load & Automatic Migration on Startup ──────────────────────
   useEffect(() => {
-    async function loadData() {
-      try {
-        // Concurrently load all native preferences in a single batched IPC round-trip
-        const [wVal, fVal, rVal, pVal, sVal, lcVal] = await Promise.all([
-          Preferences.get({ key: 'aniplay_watchlist' }),
-          Preferences.get({ key: 'aniplay_favorites' }),
-          Preferences.get({ key: 'aniplay_recently_viewed' }),
-          Preferences.get({ key: 'aniplay_progress' }),
-          Preferences.get({ key: 'aniplay_settings' }),
-          Preferences.get({ key: 'aniplay_liked_comments' }),
-        ]);
-
-        let finalWatchlist = wVal.value ? JSON.parse(wVal.value) : null;
-        let finalFavorites = fVal.value ? JSON.parse(fVal.value) : null;
-        let finalRecently = rVal.value ? JSON.parse(rVal.value) : null;
-        let finalProgress = pVal.value ? JSON.parse(pVal.value) : null;
-
-        // Migration Check: If native preferences are empty, try migrating from localStorage
-        if (!finalWatchlist && !finalFavorites && !finalRecently && !finalProgress) {
-          console.log('[AppStorage] Migrating legacy localStorage to native Preferences...');
-          const legacyW = localStorage.getItem('anilab_watchlist');
-          const legacyF = localStorage.getItem('anilab_favorites');
-          const legacyR = localStorage.getItem('anilab_recently_viewed');
-          const legacyP = localStorage.getItem('anilab_progress');
-
-          if (legacyW) {
-            finalWatchlist = JSON.parse(legacyW);
-            await Preferences.set({ key: 'aniplay_watchlist', value: legacyW });
-            localStorage.removeItem('anilab_watchlist');
-          }
-          if (legacyF) {
-            finalFavorites = JSON.parse(legacyF);
-            await Preferences.set({ key: 'aniplay_favorites', value: legacyF });
-            localStorage.removeItem('anilab_favorites');
-          }
-          if (legacyR) {
-            finalRecently = JSON.parse(legacyR);
-            await Preferences.set({ key: 'aniplay_recently_viewed', value: legacyR });
-            localStorage.removeItem('anilab_recently_viewed');
-          }
-          if (legacyP) {
-            finalProgress = JSON.parse(legacyP);
-            await Preferences.set({ key: 'aniplay_progress', value: legacyP });
-            localStorage.removeItem('anilab_progress');
+    cancelAnimation(toastProgress);
+    if (toastVisible) {
+      toastProgress.value = withTiming(1, {
+        duration: 240,
+        easing: Easing.bezier(0.22, 1.0, 0.36, 1.0),
+      });
+    } else if (toastPayload?.message) {
+      toastProgress.value = withTiming(
+        0,
+        {
+          duration: 220,
+          easing: Easing.bezier(0.32, 0.72, 0, 1),
+        },
+        (finished) => {
+          'worklet';
+          if (finished) {
+            scheduleOnRN(clearToast);
           }
         }
+      );
+    }
+  }, [toastVisible, toastPayload, toastProgress, clearToast]);
 
-        // Set React States
-        // Load settings (merged with defaults so new keys always appear)
-        if (sVal.value) {
+  const animToastStyle = useAnimatedStyle(() => ({
+    opacity: toastProgress.value,
+    transform: [
+      { translateY: (1 - toastProgress.value) * -12 },
+      { scale: 0.96 + toastProgress.value * 0.04 },
+    ],
+  }));
+
+  useEffect(() => {
+    const handler = (payload) => {
+      const msg = typeof payload === 'string' ? payload : payload?.message;
+      if (!msg) return;
+      const action = typeof payload === 'object' ? (payload?.action || null) : null;
+      setToastPayload({ message: String(msg), action });
+      setToastVisible(true);
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      toastTimer.current = setTimeout(() => {
+        setToastVisible(false);
+      }, action?.onPress ? 3600 : 2400);
+    };
+    toastListeners.add(handler);
+    return () => {
+      toastListeners.delete(handler);
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  const handleActionPress = useCallback(() => {
+    const fn = toastPayload?.action?.onPress;
+    if (toastTimer.current) {
+      clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    setToastVisible(false);
+    try { fn?.(); } catch (_) {}
+  }, [toastPayload]);
+
+  if (!toastPayload?.message) return null;
+
+  return (
+    <Animated.View
+      pointerEvents={toastPayload?.action?.onPress ? 'box-none' : 'none'}
+      style={[styles.toastWrap, { top: topInset }, animToastStyle]}
+    >
+      <View style={[styles.toastBox, { borderColor: hexToRgba(accentColor, 0.42) }]}>
+        <NativeGlassBackdrop
+          blurRadius={16}
+          cornerRadius={999}
+          tintColor="rgba(14, 16, 28, 0.88)"
+          highlightAlpha={0.16}
+          style={StyleSheet.absoluteFill}
+        />
+        <View style={[styles.toastDot, { backgroundColor: accentColor }]} />
+        <Text style={styles.toastText} numberOfLines={2}>{toastPayload.message}</Text>
+        {toastPayload.action?.label && typeof toastPayload.action?.onPress === 'function' ? (
+          <SpringPressable
+            scaleTo={0.95}
+            hitSlop={10}
+            onPress={handleActionPress}
+            style={[styles.toastActionBtn, { backgroundColor: hexToRgba(accentColor, 0.22) }]}
+          >
+            <Text style={[styles.toastActionText, { color: accentColor }]}>{toastPayload.action.label}</Text>
+          </SpringPressable>
+        ) : null}
+      </View>
+    </Animated.View>
+  );
+}
+
+const STORAGE_KEYS = {
+  WATCHLIST: 'anilab_watchlist',
+  FAVORITES: 'anilab_favorites',
+  PROGRESS: 'anilab_progress',
+  RECENT: 'anilab_recent',
+  SETTINGS: 'anilab_settings',
+  LIKED_COMMENTS: 'anilab_liked_comments',
+  TOMBSTONES: 'aniplay_cloud_tombstones',
+  PENDING_SYNC: 'aniplay_pending_cloud_sync',
+  DIRTY_IDS: 'aniplay_cloud_dirty_ids',
+};
+
+export const DEFAULT_SETTINGS = {
+  autoPlay: true,
+  autoNext: true,
+  defaultQuality: 'Auto',
+  accentColor: '#6C63FF',
+  darkMode: true,
+  downloadQuality: '720p',
+  preferredServer: 'Server 1',
+  subtitleFontSize: 17,
+  subtitleColor: '#FFFFFF',
+  subtitleBgOpacity: 0.65,
+  subtitlePosition: 'bottom',
+  autoSkipIntro: false,
+  skipTimeSec: 10,
+};
+
+function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {}
+}
+
+function sanitizePlaybackSeconds(rawVal) {
+  const n = Number(rawVal || 0);
+  // Reject legacy Date.now() millisecond epochs stored by v1.6.x or absurd >24h values
+  if (!Number.isFinite(n) || n < 0 || n > 86400) return 0;
+  return n;
+}
+
+function sanitizeProgressMap(progObj) {
+  if (!progObj || typeof progObj !== 'object') return {};
+  let changed = false;
+  const out = { ...progObj };
+  for (const aid of Object.keys(out)) {
+    const eps = out[aid];
+    if (!eps || typeof eps !== 'object') continue;
+    let epChanged = false;
+    const nextEps = { ...eps };
+    for (const epKey of Object.keys(nextEps)) {
+      const entry = nextEps[epKey];
+      if (!entry || typeof entry !== 'object') continue;
+      const safeTime = sanitizePlaybackSeconds(entry.time);
+      if (safeTime !== entry.time) {
+        const dur = Number(entry.duration || 0);
+        nextEps[epKey] = {
+          ...entry,
+          time: safeTime,
+          completed: dur > 0 && safeTime / dur >= 0.85,
+        };
+        epChanged = true;
+      }
+    }
+    if (epChanged) {
+      out[aid] = nextEps;
+      changed = true;
+    }
+  }
+  return changed ? out : progObj;
+}
+
+function compactAnimeMeta(anime, existing = {}) {
+  return {
+    id: anime.id,
+    idMal: anime.idMal || existing?.idMal || null,
+    title: anime.title || existing?.title,
+    synonyms: anime.synonyms?.length ? anime.synonyms : (existing?.synonyms || []),
+    coverImage: anime.coverImage || existing?.coverImage,
+    bannerImage: anime.bannerImage || existing?.bannerImage,
+    averageScore: anime.averageScore ?? existing?.averageScore ?? null,
+    episodes: anime.episodes ?? existing?.episodes ?? null,
+    format: anime.format || existing?.format,
+    genres: anime.genres?.length ? anime.genres : (existing?.genres || []),
+    airingStatus: anime.airingStatus || (anime.status && ['RELEASING', 'FINISHED', 'NOT_YET_RELEASED', 'CANCELLED', 'HIATUS'].includes(anime.status) ? anime.status : existing?.airingStatus) || null,
+    status: existing?.status || anime.airingStatus || anime.status || null,
+    startDate: anime.startDate || existing?.startDate || null,
+    endDate: anime.endDate || existing?.endDate || null,
+    nextAiringEpisode: anime.nextAiringEpisode || existing?.nextAiringEpisode || null,
+    season: anime.season || existing?.season || null,
+    seasonYear: anime.seasonYear || existing?.seasonYear || null,
+    isAdult: anime.isAdult ?? existing?.isAdult ?? false,
+  };
+}
+
+// Per-anime reactive progress store (decoupled from React Context state so 1.5s video ticks
+// never cascade across unrelated screens/rows/tabs).
+const progressListenersById = new Map();
+const watchedListenersById = new Map();
+const allProgressListeners = new Set();
+
+function notifyProgressSubscribers(animeId, watchedChanged = true) {
+  if (animeId) {
+    const aid = String(animeId);
+    const subs = progressListenersById.get(aid);
+    if (subs) subs.forEach(fn => { try { fn(); } catch {} });
+    if (watchedChanged) {
+      const wsubs = watchedListenersById.get(aid);
+      if (wsubs) wsubs.forEach(fn => { try { fn(); } catch {} });
+    }
+  } else {
+    progressListenersById.forEach(subs => subs.forEach(fn => { try { fn(); } catch {} }));
+    watchedListenersById.forEach(subs => subs.forEach(fn => { try { fn(); } catch {} }));
+  }
+  allProgressListeners.forEach(fn => { try { fn(); } catch {} });
+}
+
+export function AppProvider({ children }) {
+  const initialHydrated = useMemo(
+    () => hydratePersistentStorageSync() && hasCompletedLegacyCapacitorMigration(),
+    []
+  );
+  const [storageHydrated, setStorageHydrated] = useState(initialHydrated);
+
+  const [watchlist, setWatchlist] = useState(() => loadJson(STORAGE_KEYS.WATCHLIST, []));
+  const [favorites, setFavorites] = useState(() => loadJson(STORAGE_KEYS.FAVORITES, []));
+  const progressRef = useRef(sanitizeProgressMap(loadJson(STORAGE_KEYS.PROGRESS, {})));
+  const [recentlyViewed, setRecentlyViewed] = useState(() => loadJson(STORAGE_KEYS.RECENT, []));
+  const [likedComments, setLikedComments] = useState(() => loadJson(STORAGE_KEYS.LIKED_COMMENTS, {}));
+  const [settings, setSettings] = useState(() => ({
+    ...DEFAULT_SETTINGS,
+    ...loadJson(STORAGE_KEYS.SETTINGS, {}),
+  }));
+
+  const [user, setUserState] = useState(() => loadJson('aniplay_auth_user', null));
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+
+  const showToast = useCallback((msg, action = null) => {
+    dispatchToast(msg, action);
+  }, []);
+
+  const userRef = useRef(user);
+  const setUser = useCallback((nextOrUpdater) => {
+    setUserState(prev => {
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      userRef.current = next || null;
+      return next;
+    });
+  }, []);
+
+  const watchlistRef = useRef(watchlist);
+  useEffect(() => { watchlistRef.current = watchlist; }, [watchlist]);
+
+  const favoritesRef = useRef(favorites);
+  useEffect(() => { favoritesRef.current = favorites; }, [favorites]);
+
+  const recentRef = useRef(recentlyViewed);
+  useEffect(() => { recentRef.current = recentlyViewed; }, [recentlyViewed]);
+
+  const likedCommentsRef = useRef(likedComments);
+  useEffect(() => { likedCommentsRef.current = likedComments; }, [likedComments]);
+
+  const settingsRef = useRef(settings);
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
+
+  const syncTimeoutRef = useRef(null);
+  const retrySyncTimeoutRef = useRef(null);
+  const syncRetryAttemptRef = useRef(0);
+  const syncQueuePromiseRef = useRef(Promise.resolve());
+  const bootSyncedUserRef = useRef(null);
+  const pendingCloudSyncRef = useRef(Boolean(loadJson(STORAGE_KEYS.PENDING_SYNC, false)));
+  const dirtyWatchlistIdsRef = useRef(
+    new Set((loadJson(STORAGE_KEYS.DIRTY_IDS, []) || []).map((id) => String(id)).filter(Boolean))
+  );
+  const dirtyEpochsRef = useRef({});
+  const pendingRecentWriteRef = useRef(false);
+  const recentEpochRef = useRef(0);
+  const pendingSettingsWriteRef = useRef(false);
+  const settingsEpochRef = useRef(0);
+  const tombstonesRef = useRef(loadJson(STORAGE_KEYS.TOMBSTONES, {}));
+  const progressSaveTimerRef = useRef(null);
+
+  const setPendingCloudDirty = useCallback((dirty) => {
+    const val = Boolean(dirty);
+    pendingCloudSyncRef.current = val;
+    saveJson(STORAGE_KEYS.PENDING_SYNC, val);
+  }, []);
+
+  const persistDirtyIds = useCallback(() => {
+    const arr = Array.from(dirtyWatchlistIdsRef.current || []);
+    saveJson(STORAGE_KEYS.DIRTY_IDS, arr.slice(-500));
+  }, []);
+
+  const markCloudWatchlistDirty = useCallback((animeId) => {
+    if (!animeId) return;
+    const aid = String(animeId);
+    if (!dirtyWatchlistIdsRef.current) dirtyWatchlistIdsRef.current = new Set();
+    dirtyWatchlistIdsRef.current.add(aid);
+    dirtyEpochsRef.current[aid] = (dirtyEpochsRef.current[aid] || 0) + 1;
+    persistDirtyIds();
+  }, [persistDirtyIds]);
+
+  const clearCloudWatchlistDirty = useCallback((animeId, expectedEpoch = null) => {
+    if (!animeId || !dirtyWatchlistIdsRef.current) return;
+    const aid = String(animeId);
+    if (expectedEpoch != null && dirtyEpochsRef.current[aid] !== expectedEpoch) return;
+    if (dirtyWatchlistIdsRef.current.delete(aid)) {
+      persistDirtyIds();
+    }
+  }, [persistDirtyIds]);
+
+  const markCloudTombstone = useCallback((animeId) => {
+    if (!animeId) return;
+    const next = { ...(tombstonesRef.current || {}), [String(animeId)]: Date.now() };
+    const keys = Object.keys(next);
+    if (keys.length > 200) {
+      keys.sort((a, b) => (next[a] || 0) - (next[b] || 0));
+      for (let i = 0; i < keys.length - 200; i++) delete next[keys[i]];
+    }
+    tombstonesRef.current = next;
+    saveJson(STORAGE_KEYS.TOMBSTONES, next);
+  }, []);
+
+  const clearCloudTombstone = useCallback((animeId) => {
+    if (!animeId) return;
+    const aid = String(animeId);
+    if (!tombstonesRef.current?.[aid]) return;
+    const next = { ...tombstonesRef.current };
+    delete next[aid];
+    tombstonesRef.current = next;
+    saveJson(STORAGE_KEYS.TOMBSTONES, next);
+  }, []);
+
+  const runSerializedSync = useCallback((taskFn) => {
+    const run = syncQueuePromiseRef.current.then(taskFn, taskFn);
+    syncQueuePromiseRef.current = run.catch(() => {});
+    return run;
+  }, []);
+
+  const flushProgressToDisk = useCallback(() => {
+    if (progressSaveTimerRef.current) {
+      clearTimeout(progressSaveTimerRef.current);
+      progressSaveTimerRef.current = null;
+      saveJson(STORAGE_KEYS.PROGRESS, progressRef.current);
+    }
+  }, []);
+
+  const scheduleProgressSave = useCallback(() => {
+    if (progressSaveTimerRef.current) clearTimeout(progressSaveTimerRef.current);
+    progressSaveTimerRef.current = setTimeout(() => {
+      progressSaveTimerRef.current = null;
+      saveJson(STORAGE_KEYS.PROGRESS, progressRef.current);
+    }, 4500);
+  }, []);
+
+  useEffect(() => () => {
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
+    if (retrySyncTimeoutRef.current) {
+      clearTimeout(retrySyncTimeoutRef.current);
+      retrySyncTimeoutRef.current = null;
+    }
+    flushProgressToDisk();
+  }, [flushProgressToDisk]);
+
+  useEffect(() => {
+    let mounted = true;
+    let cancelHeal = null;
+    (async () => {
+      if (!initialHydrated) {
+        await hydratePersistentStorage();
+        if (!mounted) return;
+        const loadedWl = loadJson(STORAGE_KEYS.WATCHLIST, []);
+        const loadedFavs = loadJson(STORAGE_KEYS.FAVORITES, []);
+        const loadedRecent = loadJson(STORAGE_KEYS.RECENT, []);
+        const loadedProg = loadJson(STORAGE_KEYS.PROGRESS, {});
+        const loadedLiked = loadJson(STORAGE_KEYS.LIKED_COMMENTS, {});
+        const loadedSettings = { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.SETTINGS, {}) };
+        watchlistRef.current = loadedWl;
+        favoritesRef.current = loadedFavs;
+        recentRef.current = loadedRecent;
+        likedCommentsRef.current = loadedLiked;
+        settingsRef.current = loadedSettings;
+        setWatchlist(loadedWl);
+        setFavorites(loadedFavs);
+        const sanitizedProg = sanitizeProgressMap(loadedProg && typeof loadedProg === 'object' ? loadedProg : {});
+        progressRef.current = sanitizedProg;
+        if (sanitizedProg !== loadedProg) {
+          saveJson(STORAGE_KEYS.PROGRESS, sanitizedProg);
+        }
+        notifyProgressSubscribers(null);
+        setRecentlyViewed(loadedRecent);
+        setLikedComments(loadedLiked);
+        setSettings(loadedSettings);
+        tombstonesRef.current = loadJson(STORAGE_KEYS.TOMBSTONES, {});
+        pendingCloudSyncRef.current = Boolean(loadJson(STORAGE_KEYS.PENDING_SYNC, false));
+        dirtyWatchlistIdsRef.current = new Set(
+          (loadJson(STORAGE_KEYS.DIRTY_IDS, []) || []).map((id) => String(id)).filter(Boolean)
+        );
+        setUser(loadJson('aniplay_auth_user', null));
+        downloadManager.reloadFromStorage();
+        setStorageHydrated(true);
+      }
+
+      // Run local-only notifications initialization once storage is hydrated (0 network work)
+      if (!hasSessionFetched('app_startup_notifs_done')) {
+        markSessionFetched('app_startup_notifs_done');
+        cancelHeal = schedulePostLaunchTask(() => {
+          if (!mounted) return;
+          initNotifications().catch(() => {});
+        }, 400);
+      }
+    })();
+    return () => {
+      mounted = false;
+      if (cancelHeal) cancelHeal();
+    };
+  }, [initialHydrated]);
+
+  useEffect(() => subscribeUnreadCount(setUnreadCount), []);
+
+  const fetchAndMergeCloud = useCallback(async (u) => {
+    if (!u || !supabase) return { error: 'Not signed in' };
+    return runSerializedSync(async () => {
+      setIsSyncing(true);
+      try {
+        const [cloudRows, profile] = await Promise.all([
+          fetchCloudWatchlist(),
+          fetchUserProfile(u.id, { includeRecentlyViewed: true }),
+        ]);
+
+        if (profile?.nickname || profile?.avatar_url) {
           try {
-            const savedSettings = JSON.parse(sVal.value);
-            setSettings(prev => ({ ...prev, ...savedSettings, adultMode: false }));
-            localStorage.setItem('anilab_adult_mode', 'false');
+            const curProf = loadJson('aniplay_local_profile', {});
+            const mergedProf = {
+              nickname: profile.nickname || curProf.nickname || 'Anime Fan',
+              avatar: profile.avatar_url || curProf.avatar || 'accent',
+            };
+            saveJson('aniplay_local_profile', mergedProf);
           } catch (_) {}
         }
 
-        if (finalWatchlist) {
-          const minimizedW = {};
-          Object.keys(finalWatchlist).forEach(id => {
-            const item = finalWatchlist[id];
-            minimizedW[id] = {
-              ...item,
-              anime: minimizeAnime(item?.anime)
-            };
+        if (profile?.settings && typeof profile.settings === 'object') {
+          const cloudSettings = { ...profile.settings };
+          if (cloudSettings.autoplay !== undefined && cloudSettings.autoPlay === undefined) {
+            cloudSettings.autoPlay = cloudSettings.autoplay;
+          }
+          const cloudSetAt = Number(cloudSettings.updatedAt || 0);
+          setSettings(prev => {
+            const localSetAt = Number(prev?.updatedAt || 0);
+            const localNewer = localSetAt > cloudSetAt + 1500;
+            if (localNewer && localSetAt > 0) {
+              pendingSettingsWriteRef.current = true;
+            }
+            const merged = localNewer && cloudSetAt > 0
+              ? { ...DEFAULT_SETTINGS, ...cloudSettings, ...prev }
+              : { ...DEFAULT_SETTINGS, ...prev, ...cloudSettings };
+            settingsRef.current = merged;
+            saveJson(STORAGE_KEYS.SETTINGS, merged);
+            return merged;
           });
-          setWatchlist(minimizedW);
-          finalWatchlist = minimizedW;
+        } else if (settingsRef.current?.updatedAt) {
+          pendingSettingsWriteRef.current = true;
         }
-        
-        if (finalFavorites) {
-          if (Array.isArray(finalFavorites)) {
-            // Convert legacy list/Set array of IDs to object
-            const migrated = {};
-            finalFavorites.forEach(id => {
-              migrated[id] = minimizeAnime(finalWatchlist?.[id]?.anime) || { id };
+
+        const tombstones = tombstonesRef.current || {};
+        if (Array.isArray(profile?.recently_viewed) && profile.recently_viewed.length > 0) {
+          const cloudLatestViewedAt = profile.recently_viewed.reduce((mx, r) => {
+            const t = Number(r?.viewedAt || r?.timestamp || 0);
+            return t > mx ? t : mx;
+          }, 0);
+          setRecentlyViewed(prev => {
+            const localLatestViewedAt = (prev || []).reduce((mx, r) => {
+              const t = Number(r?.viewedAt || r?.timestamp || 0);
+              return t > mx ? t : mx;
+            }, 0);
+            if (localLatestViewedAt > cloudLatestViewedAt + 1500) {
+              pendingRecentWriteRef.current = true;
+            }
+            const map = new Map();
+            prev.forEach(item => map.set(String(item.id), item));
+            profile.recently_viewed.forEach(raw => {
+              const meta = raw?.anime?.id ? raw.anime : (raw?.id ? raw : null);
+              if (!meta?.id) return;
+              const aid = String(meta.id);
+              const viewedAt = Number(raw.viewedAt || raw.timestamp || 0);
+              if (tombstones[aid] && tombstones[aid] >= viewedAt) return;
+              const norm = {
+                ...compactAnimeMeta(meta),
+                lastEp: Number(raw.lastEp || raw.episode || 1),
+                viewedAt: viewedAt || Date.now(),
+              };
+              const ex = map.get(aid);
+              if (!ex || norm.viewedAt >= (ex.viewedAt || 0)) map.set(aid, { ...ex, ...norm });
             });
-            setFavorites(migrated);
-          } else {
-            const minimizedF = {};
-            Object.keys(finalFavorites).forEach(id => {
-              minimizedF[id] = minimizeAnime(finalFavorites[id]);
-            });
-            setFavorites(minimizedF);
+            const merged = Array.from(map.values()).sort((a, b) => (b.viewedAt || 0) - (a.viewedAt || 0)).slice(0, 60);
+            recentRef.current = merged;
+            saveJson(STORAGE_KEYS.RECENT, merged);
+            return merged;
+          });
+        } else if ((recentRef.current || []).length > 0) {
+          pendingRecentWriteRef.current = true;
+        }
+
+        const cloudTsByAid = new Map();
+        const cloudHasProgressByAid = new Map();
+        if (Array.isArray(cloudRows)) {
+          for (let i = 0; i < cloudRows.length; i++) {
+            const cr = cloudRows[i];
+            if (cr?.anime_id == null) continue;
+            const aid = String(cr.anime_id);
+            cloudTsByAid.set(aid, cr.updated_at ? new Date(cr.updated_at).getTime() : 0);
+            cloudHasProgressByAid.set(aid, Boolean(cr.progress?.episode));
           }
         }
-        
-        if (finalRecently)   setRecentlyViewed(finalRecently);
-        if (finalProgress)   setProgress(finalProgress);
-        if (lcVal.value) {
-          try { setLikedComments(JSON.parse(lcVal.value)); } catch (_) {}
+
+        if (Array.isArray(cloudRows) && cloudRows.length > 0) {
+          const currentWatchlist = watchlistRef.current || loadJson(STORAGE_KEYS.WATCHLIST, []);
+          const currentFavs = favoritesRef.current || loadJson(STORAGE_KEYS.FAVORITES, []);
+          const wlMap = new Map(currentWatchlist.map(w => [String(w.id), w]));
+          const favMap = new Map(currentFavs.map(f => [String(f.id), f]));
+          const progObj = { ...(progressRef.current || {}) };
+
+          const missingIds = cloudRows
+            .filter(r => {
+              const aid = r?.anime_id != null ? String(r.anime_id) : '';
+              if (!aid) return false;
+              const cloudTs = r.updated_at ? new Date(r.updated_at).getTime() : 0;
+              if (tombstones[aid] && tombstones[aid] >= cloudTs) return false;
+              return !wlMap.has(aid) && !favMap.has(aid) && !r.progress?.anime;
+            })
+            .map(r => Number(r.anime_id))
+            .filter(Boolean);
+
+          const fetchedMetaMap = new Map();
+          if (missingIds.length > 0) {
+            const metas = await getAnimeByIds(missingIds.slice(0, 50)).catch(() => []);
+            (metas || []).forEach(m => fetchedMetaMap.set(String(m.id), m));
+          }
+
+          let progUpdated = false;
+          cloudRows.forEach(row => {
+            const aid = String(row.anime_id);
+            const cloudTs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+            const deletedAt = Number(tombstones[aid] || 0);
+            if (deletedAt > 0 && deletedAt >= cloudTs) {
+              return;
+            }
+            if (deletedAt > 0 && cloudTs > deletedAt) {
+              clearCloudTombstone(aid);
+            }
+
+            const existingWl = wlMap.get(aid);
+            const existingFav = favMap.get(aid);
+            const meta = row.progress?.anime || existingWl || existingFav || fetchedMetaMap.get(aid);
+            if (!meta) return;
+
+            const localWlTs = Number(existingWl?.updatedAt || existingWl?.addedAt || 0);
+            if (!existingWl || cloudTs >= localWlTs) {
+              wlMap.set(aid, {
+                ...compactAnimeMeta(meta, existingWl),
+                status: row.status || existingWl?.status || 'Watching',
+                addedAt: existingWl?.addedAt || cloudTs || Date.now(),
+                updatedAt: Math.max(localWlTs, cloudTs || Date.now()),
+              });
+            }
+
+            if (row.favorite) {
+              const localFavTs = Number(existingFav?.updatedAt || existingFav?.addedAt || 0);
+              if (!existingFav || cloudTs >= localFavTs) {
+                favMap.set(aid, {
+                  ...compactAnimeMeta(meta, existingFav),
+                  addedAt: existingFav?.addedAt || cloudTs || Date.now(),
+                  updatedAt: Math.max(localFavTs, cloudTs || Date.now()),
+                });
+              }
+            }
+
+            if (row.progress?.episode) {
+              const epKey = String(row.progress.episode);
+              const existingEp = progObj[aid]?.[epKey];
+              const localEpTs = Number(existingEp?.updatedAt || 0);
+              if (!existingEp || cloudTs > localEpTs) {
+                const timeSec = sanitizePlaybackSeconds(row.progress.timestamp);
+                const durationSec = Number(row.progress.duration || existingEp?.duration || 0);
+                progObj[aid] = {
+                  ...(progObj[aid] || {}),
+                  [epKey]: {
+                    time: timeSec,
+                    duration: durationSec,
+                    completed: durationSec > 0 && timeSec / durationSec >= 0.85,
+                    updatedAt: cloudTs || Date.now(),
+                  },
+                };
+                progUpdated = true;
+              }
+            }
+          });
+
+          const nextWl = Array.from(wlMap.values());
+          const nextFavs = Array.from(favMap.values());
+          watchlistRef.current = nextWl;
+          favoritesRef.current = nextFavs;
+          saveJson(STORAGE_KEYS.WATCHLIST, nextWl);
+          saveJson(STORAGE_KEYS.FAVORITES, nextFavs);
+          if (progUpdated) {
+            progressRef.current = progObj;
+            saveJson(STORAGE_KEYS.PROGRESS, progObj);
+            notifyProgressSubscribers(null);
+          }
+          setWatchlist(nextWl);
+          setFavorites(nextFavs);
         }
 
-      } catch (e) {
-        console.error('[AppStorage] Error loading data from Capacitor Preferences:', e);
-      } finally {
-        setLoaded(true);
-      }
-    }
-    loadData();
-  }, []);
-
-  // ── Sync Local to Cloud ───────────────────────────────────────────
-  const syncWithCloudRef     = useRef(null);
-  const isSyncingRef         = useRef(false);
-  const hasPendingSyncRef    = useRef(false);
-  // EGRESS: 12-hour cooldown — mutations write immediately via pushAnimeToCloud,
-  // full reads (watchlist + profile) only needed ~2×/day for cross-device sync.
-  // At 5,000 DAU this keeps monthly egress well under 5 GB.
-  const SYNC_COOLDOWN_MS     = 12 * 60 * 60 * 1000; // 12 hours between full cloud reads
-  const SYNC_TS_KEY          = 'aniplay_last_sync_at';
-
-  // EGRESS: Only these 5 keys are synced to Supabase.
-  // Everything else (volume, speed, subtitle tweaks, etc.) is local-only.
-  const CLOUD_SETTINGS_KEYS  = ['darkMode', 'accentColor', 'autoplay', 'preferredServer', 'subtitleFontSize'];
-
-  const syncWithCloud = useCallback(async (activeUser = null, force = false) => {
-    if (isSyncingRef.current) {
-      hasPendingSyncRef.current = true;
-      return;
-    }
-    isSyncingRef.current = true;
-    try {
-      if (!loaded) return;
-      const u = activeUser || user;
-      if (!u) return;
-      if (!activeUser && !settingsRef.current.autoBackup) return;
-
-      // ── Sync Cooldown: skip if synced less than 10 minutes ago ──
-      // (catches TOKEN_REFRESHED firing every hour, background flushes, etc.)
-      const lastSyncAt = localStorage.getItem(SYNC_TS_KEY);
-      const now        = Date.now();
-      if (!force && lastSyncAt && (now - Number(lastSyncAt)) < SYNC_COOLDOWN_MS) {
-        return; // skip — synced recently
-      }
-
-      // ── Incremental fetch: only download rows changed since last sync ──
-      // On first ever sync (no lastSyncAt) or forced sync (e.g. sign-in) download everything.
-      const sinceTs = (!force && lastSyncAt)
-        ? new Date(Number(lastSyncAt)).toISOString()
-        : null;
-
-      // On SIGNED_IN (force=true) restore recently_viewed from cloud ONLY if local is empty.
-      // This handles new installs / cleared app data. Subsequent syncs skip it (egress saving).
-      const localIsEmpty = recentlyViewedRef.current.length === 0;
-      const needsRecentlyViewed = force && localIsEmpty;
-
-      const [cloudItems, profileData] = await Promise.all([
-        fetchCloudWatchlist(sinceTs).catch(e => { console.warn('[Supabase Sync] Watchlist fetch failed:', e.message); return []; }),
-        fetchUserProfile(u.id, { includeRecentlyViewed: needsRecentlyViewed }).catch(e => { console.warn('[Supabase Sync] Profile fetch failed:', e.message); return null; })
-      ]);
-
-      // Read current values from refs (always fresh, no stale closure)
-      const curWatchlist = { ...watchlistRef.current };
-      const curFavorites = { ...favoritesRef.current };
-      const curProgress  = { ...progressRef.current };
-
-      // Compute merged state
-      const nextWatchlist = { ...curWatchlist };
-      const nextFavorites = { ...curFavorites };
-      const nextProgress  = { ...curProgress };
-
-      if (cloudItems?.length) {
-        for (const item of cloudItems) {
-          const id          = item.anime_id;
-          const cloudProg   = item.progress || {};
-          // Prefer LOCAL anime metadata — cloud stores only a tiny stub (id+title+cover).
-          // RECOVERY: check if local data has a real title. If the previous APK stored broken
-          // {id, status} stubs, they have no title — fall back to cloud data to restore them.
-          const localAnimeMeta = curWatchlist[id]?.anime;
-          const hasGoodLocalMeta = localAnimeMeta &&
-            (localAnimeMeta.title?.romaji || localAnimeMeta.title?.english || localAnimeMeta.title?.native);
-          const animeMeta   = hasGoodLocalMeta ? localAnimeMeta : (cloudProg.anime || { id: id });
-
-          const cloudTime = new Date(item.updated_at).getTime();
-          const localTime = Math.max(
-            curWatchlist[id]?.addedAt || 0,
-            curProgress[id]?.timestamp || 0,
-            curFavorites[id]?.favoritedAt || 0
+        // Diff merged local library against cloud snapshot so boot/manual sync uploads ONLY unsynced or newer entries
+        const finalWl = watchlistRef.current || [];
+        const finalFavs = favoritesRef.current || [];
+        const finalProg = progressRef.current || {};
+        const finalWlMap = new Map(finalWl.map((w) => [String(w.id), w]));
+        const finalFavMap = new Map(finalFavs.map((f) => [String(f.id), f]));
+        const allMergedIds = new Set([
+          ...finalWlMap.keys(),
+          ...finalFavMap.keys(),
+          ...Object.keys(finalProg),
+        ]);
+        for (const aid of allMergedIds) {
+          const deletedAt = Number(tombstones[aid] || 0);
+          if (deletedAt > 0 && !finalWlMap.has(aid) && !finalFavMap.has(aid)) continue;
+          if (!cloudTsByAid.has(aid)) {
+            markCloudWatchlistDirty(aid);
+            continue;
+          }
+          const cloudTs = Number(cloudTsByAid.get(aid) || 0);
+          const wItem = finalWlMap.get(aid);
+          const fItem = finalFavMap.get(aid);
+          let localBestTs = Math.max(
+            Number(wItem?.updatedAt || wItem?.addedAt || 0),
+            Number(fItem?.updatedAt || fItem?.addedAt || 0)
           );
-
-          const isNewer = cloudTime > localTime;
-
-          // Merge watchlist (exclude transient progress-only rows)
-          if (item.status !== 'temp_watching') {
-            if (!curWatchlist[id] || isNewer) {
-              nextWatchlist[id] = { anime: animeMeta, status: item.status, addedAt: cloudTime };
-            }
-          } else {
-            // If it is temp_watching in cloud but local watchlist doesn't have it, ensure it's not local
-            if (!curWatchlist[id]) {
-              delete nextWatchlist[id];
-            }
+          let hasLocalProg = false;
+          const aidProg = finalProg[aid] || {};
+          for (const epKey of Object.keys(aidProg)) {
+            hasLocalProg = true;
+            const epTs = Number(aidProg[epKey]?.updatedAt || 0);
+            if (epTs > localBestTs) localBestTs = epTs;
           }
-
-          // Merge favorites
-          if (item.favorite) {
-            if (!curFavorites[id] || isNewer) {
-              nextFavorites[id] = { ...animeMeta, favoritedAt: curFavorites[id]?.favoritedAt || cloudTime };
-            }
-          } else {
-            if (curFavorites[id] && isNewer) {
-              delete nextFavorites[id];
-            }
-          }
-
-          // Merge episode progress
-          const cloudEp = cloudProg.episode;
-          const cloudTs = cloudProg.timestamp || 0;
-          const localTs = curProgress[id]?.timestamp || 0;
-          if (cloudEp && (!curProgress[id] || cloudTs > localTs)) {
-            nextProgress[id] = { episode: cloudEp, timestamp: cloudTs };
+          if (localBestTs > cloudTs + 1500 || (hasLocalProg && !cloudHasProgressByAid.get(aid))) {
+            markCloudWatchlistDirty(aid);
           }
         }
-      }
 
-      // Merge Settings from cloud — only compare/apply the 5 cloud-synced keys
-      let nextSettings = { ...settingsRef.current };
-      if (profileData?.settings && Object.keys(profileData.settings).length > 0) {
-        const cloudTime = profileData.settings.updatedAt || 0;
-        const localTime = settingsRef.current.updatedAt   || 0;
-        // Only pick up cloud values for the 5 keys we actually sync
-        CLOUD_SETTINGS_KEYS.forEach(key => {
-          if (profileData.settings[key] !== undefined) {
-            if (cloudTime >= localTime) {
-              nextSettings[key] = profileData.settings[key];
-            }
-          }
-        });
-        // Always preserve updatedAt winner
-        if (cloudTime > localTime) nextSettings.updatedAt = cloudTime;
-      }
-
-      // Merge Recently Viewed (Continue Watching)
-      let nextRecently = [...recentlyViewedRef.current];
-      const cloudRecently = profileData?.recently_viewed || [];
-      const mergedMap = new Map();
-
-      // 1. Seed with local items
-      nextRecently.forEach(item => {
-        const id = item?.anime?.id || item?.id;
-        if (id) mergedMap.set(String(id), item);
-      });
-
-      // 2. Merge cloud items (supports new {anime, episode, timestamp} & legacy {id, timestamp})
-      cloudRecently.forEach(item => {
-        const id = item?.anime?.id || item?.id || item?.anime_id;
-        if (id) {
-          const idStr = String(id);
-          const localMeta = curWatchlist[idStr]?.anime || curFavorites[idStr];
-          const hasGoodLocal = localMeta && (localMeta.title?.romaji || localMeta.title?.english || localMeta.title?.native);
-          const animeMeta = hasGoodLocal ? localMeta : (item?.anime || nextWatchlist[idStr]?.anime || nextFavorites[idStr] || { id: Number(idStr) });
-          const episode = item?.episode || nextProgress[idStr]?.episode || 1;
-          const timestamp = item?.timestamp || nextProgress[idStr]?.timestamp || 0;
-
-          const existing = mergedMap.get(idStr);
-          if (!existing || timestamp > (existing.timestamp || 0)) {
-            mergedMap.set(idStr, {
-              anime: animeMeta,
-              episode,
-              timestamp
-            });
-          }
-        }
-      });
-
-      // 3. Fallback: If any progress/watchlist items have episode progress but aren't in recentlyViewed, populate them
-      Object.entries(nextProgress).forEach(([idStr, prog]) => {
-        if (prog?.episode && !mergedMap.has(idStr)) {
-          const animeMeta = nextWatchlist[idStr]?.anime || nextFavorites[idStr] || { id: Number(idStr) };
-          mergedMap.set(idStr, {
-            anime: animeMeta,
-            episode: prog.episode,
-            timestamp: prog.timestamp || 0
-          });
-        }
-      });
-
-      nextRecently = Array.from(mergedMap.values())
-        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-        .slice(0, 15);
-
-      // ── Auto-Resolution of Missing Anime Titles/Covers & Ghost Entry Cleanup ──
-      // If any anime objects only have an ID (missing title/cover due to minimal cloud storage),
-      // fetch their full metadata from AniList in a single batch GraphQL call and populate them.
-      const missingIds = new Set();
-      const getAnimeId = (a) => a?.anime?.id || a?.id || a?.anime_id;
-      const hasGoodTitle = (a) => {
-        if (!a) return false;
-        const titleObj = a?.title || a?.anime?.title;
-        if (typeof titleObj === 'object' && titleObj !== null) {
-          return !!(titleObj?.romaji || titleObj?.english || titleObj?.native);
-        }
-        if (typeof titleObj === 'string') {
-          return titleObj.trim() !== '' && titleObj.toLowerCase() !== 'unknown';
-        }
-        return false;
-      };
-
-      Object.values(nextWatchlist).forEach(item => {
-        const id = getAnimeId(item);
-        if (id && !hasGoodTitle(item?.anime)) missingIds.add(Number(id));
-      });
-      Object.values(nextFavorites).forEach(anime => {
-        const id = getAnimeId(anime);
-        if (id && !hasGoodTitle(anime)) missingIds.add(Number(id));
-      });
-      nextRecently.forEach(item => {
-        const id = getAnimeId(item);
-        if (id && !hasGoodTitle(item?.anime)) missingIds.add(Number(id));
-      });
-
-      if (missingIds.size > 0) {
-        console.log(`[Supabase Sync] Resolving missing titles/covers for ${missingIds.size} anime via AniList...`);
-        try {
-          const fetchedList = await getAnimesByIds(Array.from(missingIds));
-          const animeMap = new Map();
-          fetchedList.forEach(a => { if (a?.id) animeMap.set(Number(a.id), minimizeAnime(a)); });
-
-          // Fill missing watchlist metadata
-          Object.keys(nextWatchlist).forEach(id => {
-            const numId = Number(id);
-            if (animeMap.has(numId)) {
-              nextWatchlist[id] = { ...nextWatchlist[id], anime: animeMap.get(numId) };
-            }
-          });
-
-          // Fill missing favorites metadata
-          Object.keys(nextFavorites).forEach(id => {
-            const numId = Number(id);
-            if (animeMap.has(numId)) {
-              nextFavorites[id] = animeMap.get(numId);
-            }
-          });
-
-          // Fill missing recentlyViewed metadata
-          nextRecently = nextRecently.map(item => {
-            const numId = Number(getAnimeId(item));
-            const resolvedAnime = animeMap.get(numId) || (hasGoodTitle(item?.anime) ? item.anime : null);
-            return {
-              ...item,
-              anime: resolvedAnime || { id: numId }
-            };
-          });
-        } catch (err) {
-          console.warn('[Supabase Sync] Failed to batch resolve missing anime metadata:', err.message);
-        }
-      }
-
-      // ── Clean Ghost/Unknown Stubs ──
-      // Purge any corrupted entries that failed resolution or have no valid title
-      nextRecently = nextRecently.filter(item => hasGoodTitle(item?.anime));
-
-      // Apply merged state (flat, no nesting)
-      setWatchlist(nextWatchlist);
-      setFavorites(nextFavorites);
-      setProgress(nextProgress);
-      setSettings(nextSettings);
-      setRecentlyViewed(nextRecently);
-
-      // If we just restored recently_viewed from cloud (new install), persist it locally
-      // so the next app open doesn't need another cloud fetch
-      if (needsRecentlyViewed && nextRecently.length > 0) {
-        Preferences.set({ key: 'aniplay_recently_viewed', value: JSON.stringify(nextRecently) }).catch(() => {});
-      }
-
-      // Upstream Watchlist & Progress Sync: push local-only/newer items to cloud in a single bulk upsert
-      const upsertRows = [];
-      const allAnimeIds = new Set([
-        ...Object.keys(nextWatchlist),
-        ...Object.keys(nextProgress),
-        ...Object.keys(nextFavorites)
-      ]);
-
-      for (const id of allAnimeIds) {
-        const localItem = nextWatchlist[id];
-        const localProg = nextProgress[id];
-        const localFav  = !!nextFavorites[id];
-
-        const cloudItem = cloudItems?.find(x => String(x.anime_id) === String(id));
-
-        const localStatus = localItem?.status || (cloudItem?.status || 'temp_watching');
-        const cloudFav    = cloudItem ? !!cloudItem.favorite : false;
-        const cloudEp     = cloudItem?.progress?.episode || null;
-        const localEp     = localProg?.episode || null;
-
-        const cloudAnime = cloudItem?.progress?.anime;
-        const needsMinimization = cloudAnime && (
-          cloudAnime.characters || 
-          cloudAnime.recommendations || 
-          cloudAnime.description || 
-          cloudAnime.bannerImage
-        );
-
-        // If it doesn't exist in the cloud, any of the values differ, or it needs data minimization, queue for sync
-        if (
-          !cloudItem ||
-          cloudItem.status !== localStatus ||
-          cloudFav !== localFav ||
-          cloudEp !== localEp ||
-          needsMinimization
-        ) {
-          upsertRows.push({
-            user_id: u.id,
-            anime_id: String(id),
-            status: localStatus,
-            favorite: localFav,
-            // EGRESS: tinyMinimize stores only id+title+cover (~120 bytes) for new-device display.
-            // Episode progress and continue watching are stored as episode + timestamp (unchanged).
-            // This is 73% smaller than old minimizeAnime (~450 bytes) while keeping My List working.
-            progress: {
-              episode: localEp,
-              timestamp: localProg?.timestamp || (cloudItem?.progress?.timestamp || null),
-              anime: tinyMinimize(localItem?.anime || nextFavorites[id] || cloudAnime || null),
-            },
-            updated_at: new Date().toISOString()
-          });
-        }
-      }
-
-      if (upsertRows.length > 0) {
-        console.log(`[Supabase Sync] Bulk upserting ${upsertRows.length} items upstream...`);
-        const { error } = await supabase
-          .from('watchlist')
-          .upsert(upsertRows, { onConflict: 'user_id,anime_id' });
-        if (error) throw error;
-        console.log('[Supabase Sync] Bulk upsert completed successfully.');
-      } else {
-        console.log('[Supabase Sync] Watchlist up to date.');
-      }
-
-      // Upstream Profile Sync: push merged settings/recently_viewed back if they differ
-      const cloudSettingsStr = JSON.stringify(profileData?.settings || {});
-      const nextSettingsStr  = JSON.stringify(nextSettings);
-      const cloudRecentlyStr = JSON.stringify(cloudRecently);
-      const nextRecentlyStr  = JSON.stringify(nextRecently);
-
-      const profileUpdate = {};
-      let needsProfileUpdate = false;
-
-      if (cloudSettingsStr !== nextSettingsStr) {
-        // Only write the 5 cloud-synced keys — not the full settings object
-        const slimSettings = {};
-        CLOUD_SETTINGS_KEYS.forEach(k => { slimSettings[k] = nextSettings[k]; });
-        slimSettings.updatedAt = nextSettings.updatedAt || Date.now();
-        profileUpdate.settings = slimSettings;
-        needsProfileUpdate = true;
-      }
-      if (cloudRecentlyStr !== nextRecentlyStr) {
-        profileUpdate.recently_viewed = nextRecently;
-        needsProfileUpdate = true;
-      }
-
-      if (needsProfileUpdate) {
-        console.log('[Supabase Sync] Syncing profile to cloud...');
-        let profileErr;
-        if (!profileData) {
-          console.log('[Supabase Sync] Profile row missing in DB. Creating new profile row...');
-          const nickname = u.raw_user_meta_data?.nickname || u.email?.split('@')[0] || 'User';
-          const { error } = await supabase
-            .from('user_profiles')
-            .insert({
-              id: u.id,
-              nickname,
-              ...profileUpdate
-            });
-          profileErr = error;
-        } else {
-          console.log('[Supabase Sync] Profile row exists. Updating profile row...');
-          const { error } = await supabase
-            .from('user_profiles')
-            .update(profileUpdate)
-            .eq('id', u.id);
-          profileErr = error;
-        }
-        if (profileErr) throw profileErr;
-      }
-
-      // Mark successful sync time — used for incremental fetch next time
-      localStorage.setItem(SYNC_TS_KEY, String(Date.now()));
-
-    } catch (e) {
-      console.error('[Supabase Sync Error]', e.message);
-    } finally {
-      isSyncingRef.current = false;
-      if (hasPendingSyncRef.current) {
-        hasPendingSyncRef.current = false;
-        triggerDebouncedSync();
-      }
-    }
-  }, [user, loaded]);
-
-  // Keep ref current
-  useEffect(() => { syncWithCloudRef.current = syncWithCloud; }, [syncWithCloud]);
-
-  // Trigger cloud sync when local data is fully loaded and user is present
-  useEffect(() => {
-    if (loaded && user) {
-      syncWithCloud();
-    }
-  }, [loaded, user, syncWithCloud]);
-
-  // ── One-time bulk backup on app update ─────────────────────────────────
-  // Runs ONCE per version bump — never on every launch.
-  // Gate: compares installed versionCode (from CapApp) with last-backed-up
-  // versionCode stored in Preferences. If different → diff upload → save new code.
-  useEffect(() => {
-    if (!loaded || !user) return;
-    const currentWatchlist  = watchlistRef.current;
-    const currentProgress   = progressRef.current;
-    const currentFavorites  = favoritesRef.current;
-    // Only bother if user has local data worth backing up
-    const hasLocalData = Object.keys(currentWatchlist).length > 0 ||
-                         Object.keys(currentProgress).length  > 0;
-    if (!hasLocalData) return;
-
-    async function runBackupIfNeeded() {
-      try {
-        const BACKUP_VER_KEY = 'aniplay_last_backup_version';
-        let installedVersion = '0';
-        try {
-          // Use CapApp to read real installed versionName (e.g. "1.7.5")
-          const info = await App.getInfo();
-          installedVersion = info.version || '0';
-        } catch (_) {
-          // Not native — skip
-          return;
-        }
-
-        const { value: lastBackedVersion } = await Preferences.get({ key: BACKUP_VER_KEY });
-
-        if (lastBackedVersion === installedVersion) {
-          // Already backed up for this version — do nothing
-          return;
-        }
-
-        console.log(`[Backup] New version detected (${lastBackedVersion || 'none'} → ${installedVersion}). Running backup...`);
-        const result = await backupLocalDataOnUpdate(
-          currentWatchlist,
-          currentProgress,
-          currentFavorites
-        );
-        console.log(`[Backup] Done — uploaded: ${result.backed_up}, already synced: ${result.skipped}`);
-
-        // Mark this version as backed up — won't run again until next update
-        await Preferences.set({ key: BACKUP_VER_KEY, value: installedVersion });
-      } catch (err) {
-        console.warn('[Backup] Version-gated backup skipped:', err.message);
-      }
-    }
-
-    // Delay 8s after app load so it doesn't compete with initial sync
-    const timer = setTimeout(runBackupIfNeeded, 8000);
-    return () => clearTimeout(timer);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, user]); // ← only re-check when user logs in or data loads
-
-  // Auth observer — registered ONCE, uses ref to avoid infinite re-registrations
-  useEffect(() => {
-    // Restore existing session on app open
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user) {
-        setUser(session.user);
-        syncWithCloudRef.current?.(session.user);
-      }
-    }).catch(e => console.warn('[Auth] getSession error:', e.message));
-
-    // Single persistent listener for auth state changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.user) {
-        setUser(session.user);
-        if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
-          // Full sync on explicit sign-in (force:true bypasses cooldown)
-          syncWithCloudRef.current?.(session.user, true);
-        }
-        // TOKEN_REFRESHED fires every ~1hr — let the cooldown gate handle it
-        // (sync only runs if >10 min since last sync)
-        if (event === 'TOKEN_REFRESHED') {
-          syncWithCloudRef.current?.(session.user);
-        }
-      } else if (event === 'SIGNED_OUT') {
-        setUser(null);
-        localStorage.removeItem('aniplay_last_sync_at');
+        try { localStorage.setItem('aniplay_last_sync_at', String(Date.now())); } catch (_) {}
+        return { error: null };
+      } catch (e) {
+        const msg = e?.message || 'Cloud pull failed';
+        console.warn('[CloudSync] Pull error:', msg);
+        return { error: msg };
+      } finally {
+        setIsSyncing(false);
       }
     });
-
-    return () => subscription.unsubscribe();
-  }, []); // ← empty deps: registered ONCE only
-
-  // ── Auto-save Watchlist when changed ───────────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_watchlist', value: JSON.stringify(watchlist) }).catch(console.error);
-  }, [watchlist, loaded]);
-
-  // ── Auto-save Favorites when changed ───────────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_favorites', value: JSON.stringify(favorites) }).catch(console.error);
-  }, [favorites, loaded]);
-
-  // ── Auto-save Progress when changed ────────────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_progress', value: JSON.stringify(progress) }).catch(console.error);
-  }, [progress, loaded]);
-
-  // ── Auto-save Recently Viewed when changed ─────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_recently_viewed', value: JSON.stringify(recentlyViewed) }).catch(console.error);
-  }, [recentlyViewed, loaded]);
-
-  // ── Auto-save Settings when changed ───────────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_settings', value: JSON.stringify(settings) }).catch(console.error);
-    // Fast-path: mirror theme keys to localStorage so index.html can apply them
-    // synchronously BEFORE React loads — eliminates the theme flash on every app open
-    try {
-      if (settings.accentColor) localStorage.setItem('aniplay_accent_fast', settings.accentColor);
-      localStorage.setItem('aniplay_dark_fast', String(settings.darkMode !== false));
-      localStorage.setItem('anilab_adult_mode', 'false');
-    } catch (_) {}
-  }, [settings, loaded]);
-
-  // ── Auto-save Liked Comments when changed ──────────────────────────────
-  useEffect(() => {
-    if (!loaded) return;
-    Preferences.set({ key: 'aniplay_liked_comments', value: JSON.stringify(likedComments) }).catch(console.error);
-  }, [likedComments, loaded]);
-
-  const syncTimeoutRef = useRef(null);
-
-  const triggerDebouncedSync = useCallback(() => {
-    if (!userRef.current) return;
-    if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-    syncTimeoutRef.current = setTimeout(() => {
-      console.log('[Supabase Sync] Debounced background sync triggered...');
-      syncWithCloudRef.current?.().catch(e => console.warn('[Supabase Sync] Background sync failed:', e.message));
-    }, 12000);
-  }, []); // STABLE — reads userRef + syncWithCloudRef at call-time
-
-  // Ref so action callbacks can call triggerDebouncedSync without depending on it
-  const triggerDebouncedSyncRef = useRef(null);
-  useEffect(() => { triggerDebouncedSyncRef.current = triggerDebouncedSync; }, [triggerDebouncedSync]);
-
-  const flushSync = useCallback(async () => {
-    if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-    // All mutations (add/remove/favorite/status/episode/settings) now write immediately to
-    // Supabase via pushAnimeToCloud / updateCloudSettings. There is nothing left to flush.
-    // We still call syncWithCloud WITHOUT force so the 2-hour cooldown is respected.
-    // Using force:true here caused a full cloud download on EVERY app-background event.
-    console.log('[Supabase Sync] Flush requested — respecting 2h cooldown for cloud reads...');
-    await syncWithCloudRef.current?.(); // no force:true
-  }, []); // STABLE
-
-  // ── Instant cloud write helper: upserts one row directly without sync cooldown ──
-  // Use this for user-initiated mutations (add/remove/favorite/status change) so changes
-  // reach Supabase immediately instead of waiting up to 10 minutes for the sync gate.
-  const pushAnimeToCloud = useCallback((animeId, overrides = {}) => {
-    const u = userRef.current;
-    if (!u) return;
-    const status   = overrides.status   ?? watchlistRef.current[animeId]?.status   ?? 'temp_watching';
-    const favorite = overrides.favorite ?? !!favoritesRef.current[animeId];
-    const ep       = overrides.episode  ?? progressRef.current[animeId]?.episode   ?? null;
-    const ts       = overrides.timestamp ?? progressRef.current[animeId]?.timestamp ?? null;
-    // EGRESS: store tiny anime stub (~120 bytes) for new-device My List display support.
-    // Without this, new device logins show anime with no titles or covers on My List.
-    const anime    = overrides.anime ?? watchlistRef.current[animeId]?.anime ?? favoritesRef.current[animeId] ?? null;
-    supabase
-      .from('watchlist')
-      .upsert({
-        user_id:    u.id,
-        anime_id:   String(animeId),
-        status,
-        favorite,
-        progress:   { episode: ep, timestamp: ts, anime: tinyMinimize(anime) }, // 120 bytes vs 450 bytes
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'user_id,anime_id' })
-      .then(({ error }) => {
-        if (error) console.warn('[Cloud Push Error]', error.message);
-        else console.log('[Cloud Push] Synced anime', animeId, '| status:', status, '| fav:', favorite);
-      });
-  }, []); // STABLE — reads all refs at call-time
-
-  const pushAnimeToCloudRef = useRef(null);
-  useEffect(() => { pushAnimeToCloudRef.current = pushAnimeToCloud; }, [pushAnimeToCloud]);
+  }, [runSerializedSync, clearCloudTombstone, markCloudWatchlistDirty]);
 
   const flushSyncRef = useRef(null);
+  const flushSync = useCallback(async (force = false, explicitUser = null, { fullBackup = false } = {}) => {
+    flushProgressToDisk();
+    let u = explicitUser || userRef.current;
+    if (!u && supabase) {
+      u = await getCloudUser();
+      if (u) userRef.current = u;
+    }
+    if (!u || !supabase) return { error: null };
+    if (!force && !fullBackup && !pendingCloudSyncRef.current) return { error: null };
+
+    return runSerializedSync(async () => {
+      if (!force && !fullBackup && !pendingCloudSyncRef.current) return { error: null };
+      setIsSyncing(true);
+      try {
+        const wl = watchlistRef.current || [];
+        const favs = favoritesRef.current || [];
+        const prog = progressRef.current || {};
+        const recent = recentRef.current || [];
+        const curSettings = settingsRef.current || DEFAULT_SETTINGS;
+        const wlMap = {};
+        wl.forEach(w => { wlMap[w.id] = w; });
+        const favMap = {};
+        favs.forEach(f => { favMap[f.id] = f; });
+        const recentMap = {};
+        recent.forEach(r => { if (r?.id) recentMap[r.id] = r; });
+
+        const deleteIds = Object.keys(tombstonesRef.current || {}).filter(
+          aid => !wlMap[aid] && !favMap[aid]
+        );
+        const deleteSet = new Set(deleteIds);
+
+        const dirtySnapshot = Array.from(dirtyWatchlistIdsRef.current || []).filter(
+          (aid) => !deleteSet.has(aid) && (wlMap[aid] || favMap[aid] || prog[aid])
+        );
+        const dirtyEpochSnapshot = {};
+        dirtySnapshot.forEach((aid) => {
+          dirtyEpochSnapshot[aid] = dirtyEpochsRef.current[aid] || 0;
+        });
+
+        const targetProgIds = fullBackup
+          ? Object.keys(prog)
+          : dirtySnapshot.filter((aid) => Boolean(prog[aid]));
+
+        const pSummary = {};
+        targetProgIds.forEach(aid => {
+          const epEntries = Object.entries(prog[aid] || {});
+          if (!epEntries.length) return;
+          let bestEntry = epEntries[0];
+          for (let i = 1; i < epEntries.length; i++) {
+            const cur = epEntries[i];
+            const tsDiff = (cur[1]?.updatedAt || 0) - (bestEntry[1]?.updatedAt || 0);
+            if (tsDiff > 0 || (tsDiff === 0 && Number(cur[0]) > Number(bestEntry[0]))) {
+              bestEntry = cur;
+            }
+          }
+          const [epKey, epVal] = bestEntry;
+          pSummary[aid] = {
+            episode: Number(epKey) || 1,
+            timestamp: sanitizePlaybackSeconds(epVal?.time),
+            duration: Number(epVal?.duration || 0),
+            updatedAt: Number(epVal?.updatedAt || Date.now()),
+            anime: wlMap[aid] || favMap[aid] || recentMap[aid] || null,
+          };
+        });
+
+        const shouldUploadWatchlist = fullBackup || dirtySnapshot.length > 0;
+        const shouldUploadRecent = fullBackup || pendingRecentWriteRef.current;
+        const shouldUploadSettings = fullBackup || pendingSettingsWriteRef.current;
+        const recentEpochAtStart = recentEpochRef.current;
+        const settingsEpochAtStart = settingsEpochRef.current;
+
+        const pushTasks = [];
+        const taskKinds = [];
+        if (shouldUploadWatchlist) {
+          pushTasks.push(
+            backupLocalDataOnUpdate(wlMap, pSummary, favMap, {
+              overwriteExisting: true,
+              onlyIds: fullBackup ? null : dirtySnapshot,
+            })
+          );
+          taskKinds.push('watchlist');
+        }
+        if (shouldUploadRecent) {
+          pushTasks.push(updateCloudRecentlyViewed(recent, true));
+          taskKinds.push('recent');
+        }
+        if (shouldUploadSettings) {
+          pushTasks.push(updateCloudSettings(curSettings));
+          taskKinds.push('settings');
+        }
+        if (deleteIds.length > 0) {
+          pushTasks.push(removeCloudWatchlistItems(deleteIds));
+          taskKinds.push('delete');
+        }
+
+        if (pushTasks.length === 0) {
+          syncRetryAttemptRef.current = 0;
+          setPendingCloudDirty(false);
+          try { localStorage.setItem('aniplay_last_sync_at', String(Date.now())); } catch (_) {}
+          return { error: null };
+        }
+
+        const results = await Promise.allSettled(pushTasks);
+        let firstErr = null;
+        results.forEach((r, i) => {
+          const kind = taskKinds[i];
+          if (r.status === 'rejected') {
+            firstErr = firstErr || r.reason?.message || 'Cloud sync upload failed';
+            return;
+          }
+          if (r.value?.error) {
+            firstErr = firstErr || r.value.error;
+            return;
+          }
+          if (kind === 'watchlist') {
+            dirtySnapshot.forEach((aid) => clearCloudWatchlistDirty(aid, dirtyEpochSnapshot[aid]));
+          } else if (kind === 'recent' && recentEpochRef.current === recentEpochAtStart) {
+            pendingRecentWriteRef.current = false;
+          } else if (kind === 'settings' && settingsEpochRef.current === settingsEpochAtStart) {
+            pendingSettingsWriteRef.current = false;
+          } else if (kind === 'delete' && deleteIds.length > 0) {
+            const nextTombstones = { ...(tombstonesRef.current || {}) };
+            deleteIds.forEach(aid => { delete nextTombstones[aid]; });
+            tombstonesRef.current = nextTombstones;
+            saveJson(STORAGE_KEYS.TOMBSTONES, nextTombstones);
+          }
+        });
+
+        if (firstErr) {
+          setPendingCloudDirty(true);
+          const attempt = Math.min(3, syncRetryAttemptRef.current + 1);
+          syncRetryAttemptRef.current = attempt;
+          const retryMs = attempt === 1 ? 5000 : attempt === 2 ? 15000 : 45000;
+          if (retrySyncTimeoutRef.current) clearTimeout(retrySyncTimeoutRef.current);
+          retrySyncTimeoutRef.current = setTimeout(() => {
+            retrySyncTimeoutRef.current = null;
+            if (pendingCloudSyncRef.current && userRef.current) {
+              flushSyncRef.current?.(false);
+            }
+          }, retryMs);
+          console.warn('[CloudSync] Flush partial error (will retry):', firstErr);
+          return { error: firstErr };
+        }
+
+        syncRetryAttemptRef.current = 0;
+        if (retrySyncTimeoutRef.current) {
+          clearTimeout(retrySyncTimeoutRef.current);
+          retrySyncTimeoutRef.current = null;
+        }
+        const stillDirty =
+          (dirtyWatchlistIdsRef.current?.size || 0) > 0 ||
+          pendingRecentWriteRef.current ||
+          pendingSettingsWriteRef.current;
+        setPendingCloudDirty(stillDirty);
+        try { localStorage.setItem('aniplay_last_sync_at', String(Date.now())); } catch (_) {}
+        return { error: null };
+      } catch (e) {
+        setPendingCloudDirty(true);
+        const msg = e?.message || 'Cloud sync failed';
+        console.warn('[CloudSync] Flush error:', msg);
+        return { error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    });
+  }, [flushProgressToDisk, runSerializedSync, setPendingCloudDirty, clearCloudWatchlistDirty]);
+
   useEffect(() => {
     flushSyncRef.current = flushSync;
   }, [flushSync]);
 
-  useEffect(() => {
-    let active = true;
-    let subPromise = null;
-    try {
-      subPromise = App.addListener('appStateChange', async (state) => {
-        if (!active) return;
-        if (!state.isActive) {
-          console.log('[App State] App backgrounded. Flushing sync to Supabase...');
-          try {
-            await flushSyncRef.current?.();
-          } catch (e) {
-            console.warn('[App State] Sync flush failed on background:', e.message);
-          }
-        }
-      });
-    } catch (err) {
-      console.warn('[App State] AppState listener not supported in this environment:', err.message);
+  const scheduleCloudSync = useCallback(() => {
+    setPendingCloudDirty(true);
+    if (!userRef.current) return;
+    if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+    syncTimeoutRef.current = setTimeout(() => {
+      syncTimeoutRef.current = null;
+      flushSync(false);
+    }, 1600);
+  }, [flushSync, setPendingCloudDirty]);
+
+  const syncWithCloud = useCallback(async (twoWay = true, explicitUser = null, { fullBackup = false } = {}) => {
+    let u = explicitUser || userRef.current;
+    if (!u && supabase) {
+      u = await getCloudUser();
+      if (u) userRef.current = u;
     }
-    return () => {
-      active = false;
-      if (subPromise) {
-        subPromise.then(h => h.remove()).catch(console.error);
-      }
+    if (!u) return { error: 'Not signed in' };
+    let pullErr = null;
+    if (twoWay) {
+      const pullRes = await fetchAndMergeCloud(u);
+      pullErr = pullRes?.error || null;
+    }
+    const pushRes = await flushSync(true, u, { fullBackup: Boolean(fullBackup && !pullErr) });
+    const pushErr = pushRes?.error || null;
+    return { error: pushErr || pullErr || null };
+  }, [fetchAndMergeCloud, flushSync]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    let mounted = true;
+    let cancelBootSync = null;
+    const triggerBootSync = (u) => {
+      if (!u?.id || !storageHydrated) return;
+      if (bootSyncedUserRef.current === u.id) return;
+      bootSyncedUserRef.current = u.id;
+      if (cancelBootSync) cancelBootSync();
+      // Defer cloud pull/merge until cold-start opening animation & Home first paint finish
+      cancelBootSync = schedulePostLaunchTask(() => {
+        if (!mounted || bootSyncedUserRef.current !== u.id) return;
+        syncWithCloud(true, u);
+      }, 220);
     };
-  }, []);
 
-  // ── Update Settings Helper ──────────────────────────────
-  const updateSettings = useCallback((partial) => {
-    // Compute next settings from ref (always current) so we can pass to both
-    // setSettings and updateCloudSettings in the same tick
-    const next = { ...settingsRef.current, ...partial, updatedAt: Date.now() };
-    setSettings(next);
-    // Instant cloud write — UPDATE on user_profiles, zero egress (no SELECT return)
-    const u = userRef.current;
-    if (u) {
-      updateCloudSettings(next).catch(e => console.warn('[Settings Sync]', e.message));
-    }
-    triggerDebouncedSyncRef.current?.();
-  }, []); // STABLE — reads settingsRef + userRef at call-time
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      const u = data?.session?.user || null;
+      if (u) {
+        if (userRef.current?.id !== u.id || userRef.current?.updated_at !== u.updated_at) {
+          setUser(u);
+          saveJson('aniplay_auth_user', u);
+        }
+        triggerBootSync(u);
+      }
+    }).catch(() => {});
 
-  // ── Apply theme/accent/compact styles to CSS variables/body when settings change ───
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        passwordRecoveryListeners.forEach((fn) => {
+          try { fn(); } catch (_) {}
+        });
+      }
+      const u = session?.user || null;
+      if (u) {
+        if (userRef.current?.id !== u.id || userRef.current?.updated_at !== u.updated_at) {
+          setUser(u);
+          saveJson('aniplay_auth_user', u);
+        }
+        if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+          triggerBootSync(u);
+        }
+      } else {
+        setUser(null);
+        bootSyncedUserRef.current = null;
+        if (cancelBootSync) {
+          cancelBootSync();
+          cancelBootSync = null;
+        }
+        try { localStorage.removeItem('aniplay_auth_user'); } catch (_) {}
+      }
+    });
+    return () => {
+      mounted = false;
+      if (cancelBootSync) cancelBootSync();
+      authSub?.subscription?.unsubscribe?.();
+    };
+  }, [storageHydrated, syncWithCloud]);
+
   useEffect(() => {
-    if (!loaded) return;
-    // Apply accent color and its variants to CSS variables dynamically
-    const accent = settings.accentColor || '#7c3aed';
-    document.documentElement.style.setProperty('--accent', accent);
-    document.documentElement.style.setProperty('--accent-hover', accent);
-    document.documentElement.style.setProperty('--accent-dim', `${accent}20`);
-    document.documentElement.style.setProperty('--shadow-glow', `0 0 20px ${accent}4d`);
-    // Apply dark mode (body class)
-    document.body.classList.toggle('theme-light', !settings.darkMode);
-    // Apply compact cards (body class)
-    document.body.classList.toggle('compact-cards', !!settings.compactCards);
-  }, [settings.accentColor, settings.darkMode, settings.compactCards, loaded]);
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'background' || state === 'inactive') {
+        flushProgressToDisk();
+        flushPersistentStorage({ sync: false });
+        if (pendingCloudSyncRef.current && userRef.current) {
+          flushSync(true);
+        }
+      } else if (state === 'active') {
+        if (pendingCloudSyncRef.current && userRef.current) {
+          flushSync(false);
+        }
+      }
+    });
+    const netSub = DeviceEventEmitter.addListener('AniPlayNetworkChanged', (ev) => {
+      if (ev?.isConnected && pendingCloudSyncRef.current && userRef.current) {
+        flushSync(false);
+      }
+    });
+    return () => {
+      appSub.remove();
+      netSub.remove();
+    };
+  }, [flushSync, flushProgressToDisk]);
 
-  const addToWatchlist = useCallback((anime, status = 'plan_to_watch') => {
-    const minimized = minimizeAnime(anime);
-    setWatchlist(prev => ({
-      ...prev,
-      [anime.id]: { anime: minimized, status, addedAt: Date.now() },
-    }));
-    showToast('Added to My List ✓');
-    // Instant cloud write — don't rely on debounced sync which may be blocked by 10-min cooldown
-    pushAnimeToCloudRef.current?.(anime.id, { status, favorite: false, anime: minimized });
-    triggerDebouncedSyncRef.current?.();
-  }, []); // STABLE — showToast is [] stable; reads pushAnimeToCloudRef + triggerDebouncedSyncRef at call-time
+  const addToWatchlist = useCallback((anime, status = 'Plan to Watch') => {
+    if (!anime?.id) return;
+    clearCloudTombstone(anime.id);
+    const nowTs = Date.now();
+    const prev = watchlistRef.current || [];
+    const exists = prev.find(item => String(item.id) === String(anime.id));
+    const next = exists
+      ? prev.map(item => (String(item.id) === String(anime.id) ? { ...compactAnimeMeta(anime, item), status, updatedAt: nowTs } : item))
+      : [{
+          ...compactAnimeMeta(anime),
+          status,
+          addedAt: nowTs,
+          updatedAt: nowTs,
+        }, ...prev];
+    watchlistRef.current = next;
+    saveJson(STORAGE_KEYS.WATCHLIST, next);
+    setWatchlist(next);
+    const aid = String(anime.id);
+    if (userRef.current) {
+      markCloudWatchlistDirty(aid);
+      const dirtyEp = dirtyEpochsRef.current[aid];
+      const favs = favoritesRef.current || [];
+      const prog = progressRef.current || {};
+      const isFav = favs.some(f => String(f.id) === aid);
+      const aidProg = prog[aid] || {};
+      const epEntries = Object.entries(aidProg).sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      const latestEp = epEntries[0];
+      syncCloudProgress(anime.id, status, isFav, {
+        episode: latestEp ? Number(latestEp[0]) : null,
+        timestamp: latestEp ? sanitizePlaybackSeconds(latestEp[1]?.time) : null,
+        duration: latestEp ? Number(latestEp[1]?.duration || 0) : null,
+        updatedAt: nowTs,
+        anime,
+      })
+        .then(() => clearCloudWatchlistDirty(aid, dirtyEp))
+        .catch(() => {
+          scheduleCloudSync();
+        });
+    } else {
+      markCloudWatchlistDirty(aid);
+      setPendingCloudDirty(true);
+    }
+  }, [scheduleCloudSync, clearCloudTombstone, markCloudWatchlistDirty, clearCloudWatchlistDirty, setPendingCloudDirty]);
 
   const removeFromWatchlist = useCallback((animeId) => {
-    setWatchlist(prev => {
-      const next = { ...prev };
-      delete next[animeId];
-      return next;
-    });
-    showToast('Removed from My List');
-
-    const u = userRef.current;
-    if (u) {
-      supabase
-        .from('watchlist')
-        .delete()
-        .eq('user_id', u.id)
-        .eq('anime_id', String(animeId))
-        .then(({ error }) => {
-          if (error) console.warn('[Sync error]', error.message);
-        });
+    const prev = watchlistRef.current || [];
+    const next = prev.filter(item => String(item.id) !== String(animeId));
+    watchlistRef.current = next;
+    saveJson(STORAGE_KEYS.WATCHLIST, next);
+    setWatchlist(next);
+    const favs = favoritesRef.current || [];
+    const favItem = favs.find(f => String(f.id) === String(animeId));
+    const aid = String(animeId);
+    if (!favItem) {
+      clearCloudWatchlistDirty(aid);
+      markCloudTombstone(animeId);
+    } else {
+      markCloudWatchlistDirty(aid);
     }
-  }, []); // STABLE — reads userRef.current at call-time
+    if (userRef.current) {
+      if (favItem) {
+        const dirtyEp = dirtyEpochsRef.current[aid];
+        syncCloudProgress(animeId, 'Plan to Watch', true, { anime: favItem, updatedAt: Date.now() })
+          .then(() => clearCloudWatchlistDirty(aid, dirtyEp))
+          .catch(() => { scheduleCloudSync(); });
+      } else {
+        removeCloudWatchlistItem(animeId)
+          .then(() => clearCloudTombstone(animeId))
+          .catch(() => { scheduleCloudSync(); });
+      }
+    } else {
+      setPendingCloudDirty(true);
+    }
+  }, [scheduleCloudSync, markCloudTombstone, clearCloudTombstone, markCloudWatchlistDirty, clearCloudWatchlistDirty, setPendingCloudDirty]);
 
   const updateWatchlistStatus = useCallback((animeId, status) => {
-    setWatchlist(prev => ({
-      ...prev,
-      [animeId]: { ...prev[animeId], status },
-    }));
-    // Instant cloud write — status changes must reach server immediately
-    pushAnimeToCloudRef.current?.(animeId, { status });
-    triggerDebouncedSyncRef.current?.();
-  }, []); // STABLE — reads pushAnimeToCloudRef + triggerDebouncedSyncRef at call-time
-
-  const isInWatchlist = useCallback((animeId) => Boolean(watchlist[animeId]), [watchlist]);
-
-  const toggleFavorite = useCallback((animeId, anime = null) => {
-    let isFav = false;
-    const minimized = minimizeAnime(anime);
-    setFavorites(prev => {
-      const next = { ...prev };
-      if (next[animeId]) {
-        delete next[animeId];
-        showToast('Removed from Favorites');
-        isFav = false;
-      } else {
-        next[animeId] = minimized || { id: animeId };
-        showToast('Added to Favorites ❤️');
-        isFav = true;
+    clearCloudTombstone(animeId);
+    const nowTs = Date.now();
+    const prev = watchlistRef.current || [];
+    let matchedAnime = null;
+    const next = prev.map(item => {
+      if (String(item.id) === String(animeId)) {
+        matchedAnime = { ...item, status, updatedAt: nowTs };
+        return matchedAnime;
       }
-      return next;
+      return item;
     });
-
-    const u = userRef.current;
-    if (u) {
-      const status = watchlistRef.current[animeId]?.status || 'temp_watching';
-      const ep = progressRef.current[animeId]?.episode || null;
-      const ts = progressRef.current[animeId]?.timestamp || null;
-      supabase
-        .from('watchlist')
-        .upsert({
-          user_id: u.id,
-          anime_id: String(animeId),
-          status: status,
-          favorite: isFav,
-          progress: {
-            episode: ep,
-            timestamp: ts,
-            anime: minimized || minimizeAnime(watchlistRef.current[animeId]?.anime) || { id: animeId }
-          },
-          updated_at: new Date().toISOString()
-        }, { onConflict: 'user_id,anime_id' })
-        .then(({ error }) => {
-          if (error) console.warn('[Supabase Favorite Sync Error]', error.message);
+    watchlistRef.current = next;
+    saveJson(STORAGE_KEYS.WATCHLIST, next);
+    setWatchlist(next);
+    const aid = String(animeId);
+    if (userRef.current) {
+      markCloudWatchlistDirty(aid);
+      const dirtyEp = dirtyEpochsRef.current[aid];
+      const favs = favoritesRef.current || [];
+      const prog = progressRef.current || {};
+      const isFav = favs.some(f => String(f.id) === aid);
+      const aidProg = prog[aid] || {};
+      const epEntries = Object.entries(aidProg).sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      const latestEp = epEntries[0];
+      syncCloudProgress(animeId, status, isFav, {
+        episode: latestEp ? Number(latestEp[0]) : null,
+        timestamp: latestEp ? sanitizePlaybackSeconds(latestEp[1]?.time) : null,
+        duration: latestEp ? Number(latestEp[1]?.duration || 0) : null,
+        updatedAt: nowTs,
+        anime: matchedAnime,
+      })
+        .then(() => clearCloudWatchlistDirty(aid, dirtyEp))
+        .catch(() => {
+          scheduleCloudSync();
         });
+    } else {
+      markCloudWatchlistDirty(aid);
+      setPendingCloudDirty(true);
     }
+  }, [scheduleCloudSync, clearCloudTombstone, markCloudWatchlistDirty, clearCloudWatchlistDirty, setPendingCloudDirty]);
 
-    triggerDebouncedSyncRef.current?.();
-  }, []); // STABLE — reads userRef + watchlistRef + triggerDebouncedSyncRef at call-time
-
-  const isFavorite = useCallback((animeId) => Boolean(favorites[animeId]), [favorites]);
-
-  const setEpisodeProgress = useCallback((animeId, epOrObj, seekPosition = null, duration = null, forceSync = false) => {
-    const rawEp = typeof epOrObj === 'object' && epOrObj !== null ? epOrObj.episode : epOrObj;
-    const episode = typeof rawEp === 'object' && rawEp !== null ? (rawEp.episode || 1) : (Number(rawEp) || 1);
-    const timestamp = (typeof epOrObj === 'object' && epOrObj !== null && epOrObj.timestamp) || Date.now();
-    const prevEntry = progressRef.current[animeId] || {};
-    const prevEpisodes = prevEntry.episodes || {};
-
-    const seek = seekPosition != null ? Math.floor(seekPosition) : (prevEpisodes[episode]?.seekPosition ?? (prevEntry.episode === episode ? prevEntry.seekPosition : null));
-    const dur  = duration != null ? Math.floor(duration) : (prevEpisodes[episode]?.duration ?? (prevEntry.episode === episode ? prevEntry.duration : null));
-
-    const updatedEpisodes = {
-      ...prevEpisodes,
-      [episode]: {
-        seekPosition: seek,
-        duration: dur,
-        timestamp,
-      }
-    };
-
-    const nextEntry = {
-      ...prevEntry,
-      episode,
-      timestamp,
-      seekPosition: seek,
-      duration: dur,
-      episodes: updatedEpisodes,
-    };
-
-    // Synchronous fast-cache write for immediate instant resume (always 0ms)
-    try {
-      if (seek != null) {
-        localStorage.setItem(`aniplay_resume_${animeId}_${episode}`, String(seek));
-      }
-    } catch {}
-
-    progressRef.current = {
-      ...progressRef.current,
-      [animeId]: nextEntry,
-    };
-
-    // Throttle React state re-rendering and cloud push during active playback
-    // (Prevents full-app render thrashing and network POST spam while video is playing)
-    const now = Date.now();
-    const lastSync = lastProgressSyncTimeRef.current[animeId] || 0;
-    const shouldSync = forceSync || (now - lastSync >= 15000) || (prevEntry.episode !== episode);
-
-    if (shouldSync) {
-      lastProgressSyncTimeRef.current[animeId] = now;
-      setProgress(prev => ({
-        ...prev,
-        [animeId]: nextEntry,
-      }));
-      pushAnimeToCloudRef.current?.(animeId, { episode, timestamp });
-      triggerDebouncedSyncRef.current?.();
+  const watchlistById = useMemo(() => {
+    const map = new Map();
+    for (let i = 0; i < watchlist.length; i++) {
+      const w = watchlist[i];
+      if (w?.id != null) map.set(String(w.id), w);
     }
-  }, []);
+    return map;
+  }, [watchlist]);
 
-  const getEpisodeProgress = useCallback((animeId, specificEp = null) => {
-    const p = progressRef.current[animeId];
-    const targetEp = specificEp != null ? Number(specificEp) : null;
-
-    // Check specific episode if requested
-    if (targetEp != null && p?.episodes?.[targetEp]) {
-      const epData = p.episodes[targetEp];
-      return {
-        episode: targetEp,
-        timestamp: epData.timestamp || 0,
-        seekPosition: epData.seekPosition ?? null,
-        duration: epData.duration ?? null,
-      };
+  const favoriteIdSet = useMemo(() => {
+    const set = new Set();
+    for (let i = 0; i < favorites.length; i++) {
+      const f = favorites[i];
+      if (f?.id != null) set.add(String(f.id));
     }
+    return set;
+  }, [favorites]);
 
-    // Check synchronous fast-cache for requested episode
-    if (targetEp != null) {
-      try {
-        const localSaved = localStorage.getItem(`aniplay_resume_${animeId}_${targetEp}`);
-        if (localSaved != null) {
-          const parsedSeek = parseFloat(localSaved);
-          if (!isNaN(parsedSeek) && parsedSeek > 0) {
-            return {
-              episode: targetEp,
-              timestamp: p?.timestamp || 0,
-              seekPosition: parsedSeek,
-              duration: p?.duration ?? null,
-            };
-          }
-        }
-      } catch {}
+  const isInWatchlist = useCallback(
+    (animeId) => animeId != null && watchlistById.has(String(animeId)),
+    [watchlistById]
+  );
+
+  const getWatchlistItem = useCallback(
+    (animeId) => (animeId != null ? watchlistById.get(String(animeId)) || null : null),
+    [watchlistById]
+  );
+
+  const toggleFavorite = useCallback((anime) => {
+    if (!anime?.id) return false;
+    const nowTs = Date.now();
+    const prev = favoritesRef.current || [];
+    const exists = prev.some(f => String(f.id) === String(anime.id));
+    const next = exists
+      ? prev.filter(f => String(f.id) !== String(anime.id))
+      : [{
+          ...compactAnimeMeta(anime),
+          addedAt: nowTs,
+          updatedAt: nowTs,
+        }, ...prev];
+    const added = !exists;
+    favoritesRef.current = next;
+    saveJson(STORAGE_KEYS.FAVORITES, next);
+    setFavorites(next);
+    const wlItem = (watchlistRef.current || []).find(item => String(item.id) === String(anime.id)) || null;
+    const aid = String(anime.id);
+    if (added) {
+      clearCloudTombstone(anime.id);
+      markCloudWatchlistDirty(aid);
+    } else if (!wlItem) {
+      clearCloudWatchlistDirty(aid);
+      markCloudTombstone(anime.id);
+    } else {
+      markCloudWatchlistDirty(aid);
     }
-
-    if (!p) return null;
-    const rawEp = typeof p.episode === 'object' && p.episode !== null ? p.episode.episode : p.episode;
-    const currentEp = Number(rawEp) || 1;
-
-    // If targetEp was specified and matches currentEp or if no targetEp was specified
-    if (targetEp == null || targetEp === currentEp) {
-      return {
-        episode: currentEp,
-        timestamp: p.timestamp || 0,
-        seekPosition: p.seekPosition ?? null,
-        duration: p.duration ?? null,
-      };
-    }
-
-    return null;
-  }, []);
-
-
-  const addToRecentlyViewed = useCallback((anime, episode) => {
-    let nextRecently = [];
-    setRecentlyViewed(prev => {
-      const filtered = prev.filter(item => item?.anime?.id !== anime.id);
-      // Use the shared minimizeAnime helper to ensure all needed fields (including
-      // nextAiringEpisode + episodes) are preserved for accurate episode count display
-      const minimizedAnime = minimizeAnime(anime) || {
-        id: anime.id,
-        title: anime.title || {},
-        coverImage: anime.coverImage || {},
-        status: anime.status || 'FINISHED',
-        episodes: anime.episodes,
-        format: anime.format,
-        nextAiringEpisode: anime.nextAiringEpisode
-          ? { episode: anime.nextAiringEpisode.episode, timeUntilAiring: anime.nextAiringEpisode.timeUntilAiring }
-          : null,
-      };
-
-      nextRecently = [{ anime: minimizedAnime, episode, timestamp: Date.now() }, ...filtered].slice(0, 15);
-      return nextRecently;
-    });
-
-    const u = userRef.current;
-    if (u) {
-      updateCloudRecentlyViewed(nextRecently).catch(e => console.warn('[RecentlyViewed Sync]', e.message));
-    }
-    triggerDebouncedSyncRef.current?.();
-  }, []); // STABLE
-
-  // ── Remove a single anime from history (watching) ─────────────────────────
-  // Removes from recentlyViewed + progress (local + cloud).
-  // BUG FIX: previous version had a stale closure where nextRecently was always
-  // [] because it was captured before the setRecentlyViewed callback ran.
-  const removeFromRecentlyViewed = useCallback((animeId) => {
-    const id = String(animeId);
-
-    // 1. Remove from React state — both sources that feed the "watching" list
-    setRecentlyViewed(prev => {
-      const next = prev.filter(item => String(item?.anime?.id) !== id);
-      // Persist locally INSIDE the callback so we have the correct value
-      Preferences.set({ key: 'aniplay_recently_viewed', value: JSON.stringify(next) }).catch(() => {});
-      // Sync the filtered list to cloud (fire-and-forget)
-      if (userRef.current) {
-        updateCloudRecentlyViewed(next).catch(e => console.warn('[Sync] recentlyViewed:', e.message));
-      }
-      return next;
-    });
-
-    setProgress(prev => {
-      const next = { ...prev };
-      delete next[id];
-      // Persist progress deletion immediately
-      Preferences.set({ key: 'aniplay_progress', value: JSON.stringify(next) }).catch(() => {});
-      return next;
-    });
-
-    // 2. Delete from Supabase watchlist table
     if (userRef.current) {
-      supabase
-        .from('watchlist')
-        .delete()
-        .eq('user_id', userRef.current.id)
-        .eq('anime_id', id)
-        .then(({ error }) => { if (error) console.warn('[Sync] watchlist delete error:', error.message); });
-    }
-
-    showToast('Removed from history');
-  }, []); // STABLE — uses refs, not captured state
-
-  // ── Remove a completed anime from history ────────────────────────────────
-  // Removes from watchlist + favorites + recentlyViewed + progress (local + cloud).
-  const removeFromHistory = useCallback((animeId) => {
-    const id = String(animeId);
-
-    // Remove from all local state stores
-    setWatchlist(prev => {
-      const next = { ...prev };
-      delete next[id];
-      Preferences.set({ key: 'aniplay_watchlist', value: JSON.stringify(next) }).catch(() => {});
-      return next;
-    });
-
-    setProgress(prev => {
-      const next = { ...prev };
-      delete next[id];
-      Preferences.set({ key: 'aniplay_progress', value: JSON.stringify(next) }).catch(() => {});
-      return next;
-    });
-
-    setRecentlyViewed(prev => {
-      const next = prev.filter(item => String(item?.anime?.id) !== id);
-      Preferences.set({ key: 'aniplay_recently_viewed', value: JSON.stringify(next) }).catch(() => {});
-      if (userRef.current) {
-        updateCloudRecentlyViewed(next).catch(() => {});
-      }
-      return next;
-    });
-
-    // Delete from Supabase watchlist table
-    if (userRef.current) {
-      supabase
-        .from('watchlist')
-        .delete()
-        .eq('user_id', userRef.current.id)
-        .eq('anime_id', id)
-        .then(({ error }) => { if (error) console.warn('[Sync] watchlist delete error:', error.message); });
-    }
-
-    showToast('Removed from history');
-  }, []); // STABLE
-
-  // ── Liked Comments (local only, for comment reaction UI) ───────────────
-  const toggleLikeComment = useCallback((commentId) => {
-    let isLiking = false;
-    setLikedComments(prev => {
-      if (prev.includes(commentId)) {
-        return prev.filter(id => id !== commentId);
+      if (!added && !wlItem) {
+        removeCloudWatchlistItem(anime.id)
+          .then(() => clearCloudTombstone(anime.id))
+          .catch(() => { scheduleCloudSync(); });
       } else {
-        isLiking = true;
-        return [...prev, commentId];
+        const dirtyEp = dirtyEpochsRef.current[aid];
+        const prog = progressRef.current || {};
+        const aidProg = prog[aid] || {};
+        const epEntries = Object.entries(aidProg).sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+        const latestEp = epEntries[0];
+        syncCloudProgress(anime.id, wlItem?.status || 'Watching', added, {
+          episode: latestEp ? Number(latestEp[0]) : null,
+          timestamp: latestEp ? sanitizePlaybackSeconds(latestEp[1]?.time) : null,
+          duration: latestEp ? Number(latestEp[1]?.duration || 0) : null,
+          updatedAt: nowTs,
+          anime,
+        })
+          .then(() => clearCloudWatchlistDirty(aid, dirtyEp))
+          .catch(() => { scheduleCloudSync(); });
       }
-    });
-    return isLiking;
-  }, []); // STABLE
-
-  // ── Memoize context value ───────────────────────────────────────────────
-  // PRODUCTION FIX: toast is intentionally EXCLUDED from the context value.
-  // Including toast caused an app-wide re-render of all useApp() consumers
-  // every 2.5 seconds (show + hide cycle). Toast is rendered directly inside
-  // AppProvider without going through context. Only showToast (stable []) is
-  // exposed so consumers can trigger it without subscribing to toast state.
-  //
-  // All action callbacks (addToWatchlist, toggleFavorite, etc.) are now []  
-  // deps (stable, created once at mount) thanks to userRef and
-  // triggerDebouncedSyncRef. On login, only syncWithCloud (which genuinely
-  // needs user) updates in context — causing at most 1 Browse re-render.
-  // ── Notification Unread Badge Management ──────────────────────────────
-  const [unreadCount, setUnreadCount] = useState(0);
-
-  const calculateUnreadCount = useCallback(async () => {
-    let count = 0;
-    try {
-      const raw = localStorage.getItem('aniplay_local_notifications') || '[]';
-      const list = JSON.parse(raw);
-      const now = Date.now();
-      const localUnread = list.filter(n => {
-        if (n.is_read) return false;
-        const cAt = n.created_at ? new Date(n.created_at).getTime() : now;
-        return cAt <= now;
-      }).length;
-      count += localUnread;
-    } catch (_) {}
-
-    if (userRef.current?.id) {
-      try {
-        const { count: remoteUnread, error } = await supabase
-          .from('notifications')
-          .select('id', { count: 'exact', head: true })
-          .eq('target_user_id', userRef.current.id)
-          .eq('is_read', false);
-        if (!error && typeof remoteUnread === 'number') {
-          count += remoteUnread;
-        }
-      } catch (_) {}
+    } else {
+      setPendingCloudDirty(true);
     }
+    return added;
+  }, [scheduleCloudSync, clearCloudTombstone, markCloudTombstone, markCloudWatchlistDirty, clearCloudWatchlistDirty, setPendingCloudDirty]);
 
-    setUnreadCount(count);
+  const isFavorite = useCallback(
+    (animeId) => animeId != null && favoriteIdSet.has(String(animeId)),
+    [favoriteIdSet]
+  );
+
+  const setEpisodeProgress = useCallback((animeId, episodeNum, timeSec, durationSec = 0) => {
+    if (!animeId || !episodeNum) return;
+    const aid = String(animeId);
+    clearCloudTombstone(aid);
+    const ep = String(episodeNum);
+    const prev = progressRef.current || {};
+    const hadEpAlready = Boolean(prev[aid]?.[ep]);
+    progressRef.current = {
+      ...prev,
+      [aid]: {
+        ...(prev[aid] || {}),
+        [ep]: {
+          time: sanitizePlaybackSeconds(Math.floor(timeSec || 0)),
+          duration: Math.floor(durationSec || 0),
+          completed: durationSec > 0 && sanitizePlaybackSeconds(timeSec) / durationSec >= 0.85,
+          updatedAt: Date.now(),
+        },
+      },
+    };
+    scheduleProgressSave();
+    notifyProgressSubscribers(aid, !hadEpAlready);
+    markCloudWatchlistDirty(aid);
+    scheduleCloudSync();
+  }, [scheduleProgressSave, scheduleCloudSync, clearCloudTombstone, markCloudWatchlistDirty]);
+
+  const getEpisodeProgress = useCallback(
+    (animeId, episodeNum) => progressRef.current?.[String(animeId)]?.[String(episodeNum)] || null,
+    []
+  );
+
+  const getWatchedEpisodes = useCallback((animeId) => {
+    const map = progressRef.current?.[String(animeId)];
+    if (!map) return new Set();
+    return new Set(Object.keys(map).map(Number).filter(Boolean));
   }, []);
 
-  const refreshUnreadCount = useCallback(() => {
-    calculateUnreadCount().catch(() => {});
-  }, [calculateUnreadCount]);
-
-  useEffect(() => {
-    refreshUnreadCount();
-    const handleUpdate = () => refreshUnreadCount();
-    window.addEventListener('aniplay_unread_notifications_updated', handleUpdate);
-    window.addEventListener('focus', handleUpdate);
-    return () => {
-      window.removeEventListener('aniplay_unread_notifications_updated', handleUpdate);
-      window.removeEventListener('focus', handleUpdate);
+  const addToRecentlyViewed = useCallback((anime, lastEp = 1, audioTrack = null) => {
+    if (!anime?.id) return;
+    clearCloudTombstone(anime.id);
+    pendingRecentWriteRef.current = true;
+    recentEpochRef.current += 1;
+    const prev = recentRef.current || [];
+    const existing = prev.find(i => String(i.id) === String(anime.id));
+    const compact = {
+      ...compactAnimeMeta(anime, existing),
+      lastEp: Number(lastEp || existing?.lastEp || 1),
+      audioTrack: audioTrack || existing?.audioTrack || 'sub',
+      viewedAt: Date.now(),
     };
-  }, [refreshUnreadCount, user]);
+    const next = [compact, ...prev.filter(i => String(i.id) !== String(anime.id))].slice(0, 60);
+    recentRef.current = next;
+    saveJson(STORAGE_KEYS.RECENT, next);
+    setRecentlyViewed(next);
+    scheduleCloudSync();
+  }, [scheduleCloudSync, clearCloudTombstone]);
 
-  // ── Realtime Notification Listener (Instant Alert on Likes & Replies) ──
-  useEffect(() => {
-    if (!user?.id) return;
+  const removeFromRecentlyViewed = useCallback((animeId) => {
+    markCloudTombstone(animeId);
+    pendingRecentWriteRef.current = true;
+    recentEpochRef.current += 1;
+    const prev = recentRef.current || [];
+    const next = prev.filter(i => String(i.id) !== String(animeId));
+    recentRef.current = next;
+    saveJson(STORAGE_KEYS.RECENT, next);
+    setRecentlyViewed(next);
+    scheduleCloudSync();
+  }, [scheduleCloudSync, markCloudTombstone]);
 
-    const channel = supabase
-      .channel(`realtime_notifs_${user.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'notifications',
-          filter: `target_user_id=eq.${user.id}`,
-        },
-        (payload) => {
-          const notif = payload.new;
-          if (!notif) return;
+  const clearRecentlyViewed = useCallback(() => {
+    pendingRecentWriteRef.current = true;
+    recentEpochRef.current += 1;
+    recentRef.current = [];
+    saveJson(STORAGE_KEYS.RECENT, []);
+    setRecentlyViewed([]);
+    scheduleCloudSync();
+  }, [scheduleCloudSync]);
 
-          refreshUnreadCount();
+  const toggleLikedComment = useCallback((commentId) => {
+    const prev = likedCommentsRef.current || {};
+    const next = { ...prev };
+    if (next[commentId]) delete next[commentId];
+    else next[commentId] = true;
+    likedCommentsRef.current = next;
+    saveJson(STORAGE_KEYS.LIKED_COMMENTS, next);
+    setLikedComments(next);
+  }, []);
 
-          const isLike = notif.type === 'like';
-          const isReply = notif.type === 'reply';
-          const title = isLike
-            ? `❤️ ${notif.actor_name || 'Someone'} liked your comment`
-            : isReply
-              ? `💬 ${notif.actor_name || 'Someone'} replied to your comment`
-              : `🎬 ${notif.actor_name || 'AniPlay'}`;
+  const isCommentLiked = useCallback(
+    (commentId) => Boolean(likedComments[commentId]),
+    [likedComments]
+  );
 
-          const body = notif.comment_preview || (isLike ? 'Liked your comment' : 'Replied to your comment');
+  const updateSettings = useCallback((partial) => {
+    const next = { ...(settingsRef.current || DEFAULT_SETTINGS), ...partial, updatedAt: Date.now() };
+    settingsRef.current = next;
+    saveJson(STORAGE_KEYS.SETTINGS, next);
+    setSettings(next);
+    pendingSettingsWriteRef.current = true;
+    settingsEpochRef.current += 1;
+    scheduleCloudSync();
+  }, [scheduleCloudSync]);
 
-          triggerNativeBanner({
-            title,
-            body,
-            animeId: notif.anime_id,
-            extraData: {
-              type: notif.type,
-              target_user_id: notif.target_user_id,
-              actorName: notif.actor_name,
-            },
-          });
-        }
-      )
-      .subscribe();
+  const exportBackupData = useCallback(() => {
+    return JSON.stringify(
+      {
+        app: 'AniPlay Native',
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        watchlist: watchlistRef.current || [],
+        favorites: favoritesRef.current || [],
+        recentlyViewed: recentRef.current || [],
+        progress: progressRef.current || {},
+        settings: settingsRef.current || DEFAULT_SETTINGS,
+        likedComments: likedCommentsRef.current || {},
+      },
+      null,
+      2
+    );
+  }, []);
 
-    return () => {
-      supabase.removeChannel(channel);
+  const importBackupData = useCallback((rawInput) => {
+    const parsed = typeof rawInput === 'string' ? JSON.parse(rawInput) : rawInput;
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Invalid backup JSON payload');
+    }
+    const hasKnownKey =
+      Array.isArray(parsed.watchlist) ||
+      Array.isArray(parsed.favorites) ||
+      Array.isArray(parsed.recentlyViewed) ||
+      (parsed.progress && typeof parsed.progress === 'object') ||
+      (parsed.settings && typeof parsed.settings === 'object');
+    if (!hasKnownKey) {
+      throw new Error('Backup file does not contain AniPlay library data');
+    }
+
+    if (Array.isArray(parsed.watchlist)) {
+      const nextWl = parsed.watchlist.filter(i => i && i.id != null);
+      watchlistRef.current = nextWl;
+      saveJson(STORAGE_KEYS.WATCHLIST, nextWl);
+      setWatchlist(nextWl);
+      nextWl.forEach(i => markCloudWatchlistDirty(i.id));
+    }
+    if (Array.isArray(parsed.favorites)) {
+      const nextFav = parsed.favorites.filter(i => i && i.id != null);
+      favoritesRef.current = nextFav;
+      saveJson(STORAGE_KEYS.FAVORITES, nextFav);
+      setFavorites(nextFav);
+      nextFav.forEach(i => markCloudWatchlistDirty(i.id));
+    }
+    if (Array.isArray(parsed.recentlyViewed)) {
+      const nextRec = parsed.recentlyViewed.filter(i => i && i.id != null).slice(0, 60);
+      recentRef.current = nextRec;
+      saveJson(STORAGE_KEYS.RECENT, nextRec);
+      setRecentlyViewed(nextRec);
+      pendingRecentWriteRef.current = true;
+      recentEpochRef.current += 1;
+    }
+    if (parsed.progress && typeof parsed.progress === 'object' && !Array.isArray(parsed.progress)) {
+      progressRef.current = parsed.progress;
+      saveJson(STORAGE_KEYS.PROGRESS, parsed.progress);
+      Object.keys(parsed.progress).forEach(aid => markCloudWatchlistDirty(aid));
+      notifyProgressSubscribers(null);
+    }
+    if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
+      const nextSet = { ...DEFAULT_SETTINGS, ...parsed.settings, updatedAt: Date.now() };
+      settingsRef.current = nextSet;
+      saveJson(STORAGE_KEYS.SETTINGS, nextSet);
+      setSettings(nextSet);
+      pendingSettingsWriteRef.current = true;
+      settingsEpochRef.current += 1;
+    }
+    if (parsed.likedComments && typeof parsed.likedComments === 'object' && !Array.isArray(parsed.likedComments)) {
+      likedCommentsRef.current = parsed.likedComments;
+      saveJson(STORAGE_KEYS.LIKED_COMMENTS, parsed.likedComments);
+      setLikedComments(parsed.likedComments);
+    }
+    flushPersistentStorage({ sync: true });
+    scheduleCloudSync();
+    return {
+      watchlistCount: watchlistRef.current.length,
+      favoritesCount: favoritesRef.current.length,
+      recentCount: recentRef.current.length,
     };
-  }, [user?.id, refreshUnreadCount]);
+  }, [scheduleCloudSync, markCloudWatchlistDirty]);
 
-  const contextValue = useMemo(() => ({
-    watchlist, addToWatchlist, removeFromWatchlist, updateWatchlistStatus, isInWatchlist,
-    favorites, toggleFavorite, isFavorite,
-    progress, setEpisodeProgress, getEpisodeProgress,
-    recentlyViewed, addToRecentlyViewed, removeFromRecentlyViewed, removeFromHistory,
-    likedComments, toggleLikeComment,
-    showToast, loaded, user, userProfile, syncWithCloud, flushSync,
-    settings, updateSettings,
-    unreadCount,
-    refreshUnreadCount,
-  }), [
-    watchlist, addToWatchlist, removeFromWatchlist, updateWatchlistStatus, isInWatchlist,
-    favorites, toggleFavorite, isFavorite,
-    progress, setEpisodeProgress, getEpisodeProgress,
-    recentlyViewed, addToRecentlyViewed, removeFromRecentlyViewed, removeFromHistory,
-    likedComments, toggleLikeComment,
-    showToast, loaded, user, syncWithCloud, flushSync,
-    settings, updateSettings, unreadCount, refreshUnreadCount
-  ]);
+  const resetAllData = useCallback(() => {
+    if (progressSaveTimerRef.current) {
+      clearTimeout(progressSaveTimerRef.current);
+      progressSaveTimerRef.current = null;
+    }
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
+    if (retrySyncTimeoutRef.current) {
+      clearTimeout(retrySyncTimeoutRef.current);
+      retrySyncTimeoutRef.current = null;
+    }
+    syncRetryAttemptRef.current = 0;
+    pendingRecentWriteRef.current = false;
+    pendingSettingsWriteRef.current = false;
+    dirtyWatchlistIdsRef.current = new Set();
+    dirtyEpochsRef.current = {};
+    persistDirtyIds();
+    tombstonesRef.current = {};
+    setPendingCloudDirty(false);
+    watchlistRef.current = [];
+    favoritesRef.current = [];
+    recentRef.current = [];
+    likedCommentsRef.current = {};
+    settingsRef.current = DEFAULT_SETTINGS;
+    setWatchlist([]);
+    setFavorites([]);
+    progressRef.current = {};
+    notifyProgressSubscribers(null);
+    setRecentlyViewed([]);
+    setLikedComments({});
+    setSettings(DEFAULT_SETTINGS);
+    clearAllCachesAndSession();
+    try { Object.values(STORAGE_KEYS).forEach(k => localStorage.removeItem(k)); } catch (_) {}
+    downloadManager.reloadFromStorage();
+    flushPersistentStorage({ sync: true });
+    showToast('Local data cleared');
+  }, [showToast, persistDirtyIds, setPendingCloudDirty]);
+
+  const accentColor = settings?.accentColor || '#6C63FF';
+  const accentDim = useMemo(() => hexToRgba(accentColor, 0.14), [accentColor]);
+  const accentGlow = useMemo(() => hexToRgba(accentColor, 0.35), [accentColor]);
+  const isDarkMode = settings?.darkMode !== false;
+
+  const themeValue = useMemo(
+    () => ({
+      accentColor,
+      accentDim,
+      accentGlow,
+      isDarkMode,
+      showToast,
+    }),
+    [accentColor, accentDim, accentGlow, isDarkMode, showToast]
+  );
+
+  const settingsValue = useMemo(
+    () => ({
+      settings,
+      updateSettings,
+    }),
+    [settings, updateSettings]
+  );
+
+  const authValue = useMemo(
+    () => ({
+      storageHydrated,
+      user,
+      setUser,
+      syncWithCloud,
+      flushSync,
+    }),
+    [storageHydrated, user, syncWithCloud, flushSync]
+  );
+
+  const watchlistStateValue = useMemo(
+    () => ({
+      watchlist,
+      addToWatchlist,
+      removeFromWatchlist,
+      updateWatchlistStatus,
+      isInWatchlist,
+      getWatchlistItem,
+    }),
+    [
+      watchlist,
+      addToWatchlist,
+      removeFromWatchlist,
+      updateWatchlistStatus,
+      isInWatchlist,
+      getWatchlistItem,
+    ]
+  );
+
+  const watchlistActionsValue = useMemo(
+    () => ({
+      addToWatchlist,
+      removeFromWatchlist,
+      updateWatchlistStatus,
+    }),
+    [addToWatchlist, removeFromWatchlist, updateWatchlistStatus]
+  );
+
+  const favoritesStateValue = useMemo(
+    () => ({
+      favorites,
+      toggleFavorite,
+      isFavorite,
+    }),
+    [favorites, toggleFavorite, isFavorite]
+  );
+
+  const favoritesActionsValue = useMemo(
+    () => ({
+      toggleFavorite,
+    }),
+    [toggleFavorite]
+  );
+
+  const recentStateValue = useMemo(
+    () => ({
+      recentlyViewed,
+      addToRecentlyViewed,
+      removeFromRecentlyViewed,
+      removeFromHistory: removeFromRecentlyViewed,
+      clearRecentlyViewed,
+    }),
+    [recentlyViewed, addToRecentlyViewed, removeFromRecentlyViewed, clearRecentlyViewed]
+  );
+
+  const recentActionsValue = useMemo(
+    () => ({
+      addToRecentlyViewed,
+      removeFromRecentlyViewed,
+      removeFromHistory: removeFromRecentlyViewed,
+      clearRecentlyViewed,
+    }),
+    [addToRecentlyViewed, removeFromRecentlyViewed, clearRecentlyViewed]
+  );
+
+  const backupActionsValue = useMemo(
+    () => ({
+      exportBackupData,
+      importBackupData,
+      resetAllData,
+    }),
+    [exportBackupData, importBackupData, resetAllData]
+  );
+
+  const collectionsValue = useMemo(
+    () => ({
+      watchlist,
+      favorites,
+      recentlyViewed,
+      addToWatchlist,
+      removeFromWatchlist,
+      updateWatchlistStatus,
+      isInWatchlist,
+      getWatchlistItem,
+      toggleFavorite,
+      isFavorite,
+      addToRecentlyViewed,
+      removeFromRecentlyViewed,
+      removeFromHistory: removeFromRecentlyViewed,
+      clearRecentlyViewed,
+      exportBackupData,
+      importBackupData,
+      resetAllData,
+    }),
+    [
+      watchlist,
+      favorites,
+      recentlyViewed,
+      addToWatchlist,
+      removeFromWatchlist,
+      updateWatchlistStatus,
+      isInWatchlist,
+      getWatchlistItem,
+      toggleFavorite,
+      isFavorite,
+      addToRecentlyViewed,
+      removeFromRecentlyViewed,
+      clearRecentlyViewed,
+      exportBackupData,
+      importBackupData,
+      resetAllData,
+    ]
+  );
+
+  const commentLikesValue = useMemo(
+    () => ({
+      likedComments,
+      toggleLikedComment,
+      isCommentLiked,
+    }),
+    [likedComments, toggleLikedComment, isCommentLiked]
+  );
+
+  const progressActionsValue = useMemo(
+    () => ({
+      progressRef,
+      setEpisodeProgress,
+      getEpisodeProgress,
+      getWatchedEpisodes,
+      flushProgressToDisk,
+    }),
+    [setEpisodeProgress, getEpisodeProgress, getWatchedEpisodes, flushProgressToDisk]
+  );
+
+  const contextValue = useMemo(
+    () => ({
+      ...themeValue,
+      ...settingsValue,
+      ...authValue,
+      isSyncing,
+      unreadCount,
+      ...collectionsValue,
+      ...commentLikesValue,
+      progress: progressRef.current,
+      setEpisodeProgress,
+      getEpisodeProgress,
+      getWatchedEpisodes,
+    }),
+    [
+      themeValue,
+      settingsValue,
+      authValue,
+      isSyncing,
+      unreadCount,
+      collectionsValue,
+      commentLikesValue,
+      setEpisodeProgress,
+      getEpisodeProgress,
+      getWatchedEpisodes,
+    ]
+  );
 
   return (
-    <AppContext.Provider value={contextValue}>
-      {children}
-      {/* Global Toast — rendered directly (not via context) to avoid app-wide re-renders */}
-      <div className={`toast ${toast.show ? 'show' : ''}`}>{toast.msg}</div>
-    </AppContext.Provider>
+    <ThemeAppContext.Provider value={themeValue}>
+      <PlaybackSettingsContext.Provider value={settingsValue}>
+        <UnreadNotificationsContext.Provider value={unreadCount}>
+          <AuthAppContext.Provider value={authValue}>
+            <SyncStatusContext.Provider value={isSyncing}>
+              <WatchlistStateContext.Provider value={watchlistStateValue}>
+                <WatchlistActionsContext.Provider value={watchlistActionsValue}>
+                  <FavoritesStateContext.Provider value={favoritesStateValue}>
+                    <FavoritesActionsContext.Provider value={favoritesActionsValue}>
+                      <RecentStateContext.Provider value={recentStateValue}>
+                        <RecentActionsContext.Provider value={recentActionsValue}>
+                          <BackupActionsContext.Provider value={backupActionsValue}>
+                            <CollectionsAppContext.Provider value={collectionsValue}>
+                              <CommentLikesContext.Provider value={commentLikesValue}>
+                                <ProgressActionsContext.Provider value={progressActionsValue}>
+                                  <AppContext.Provider value={contextValue}>
+                                    {children}
+                                    <ToastOverlay accentColor={accentColor} />
+                                  </AppContext.Provider>
+                                </ProgressActionsContext.Provider>
+                              </CommentLikesContext.Provider>
+                            </CollectionsAppContext.Provider>
+                          </BackupActionsContext.Provider>
+                        </RecentActionsContext.Provider>
+                      </RecentStateContext.Provider>
+                    </FavoritesActionsContext.Provider>
+                  </FavoritesStateContext.Provider>
+                </WatchlistActionsContext.Provider>
+              </WatchlistStateContext.Provider>
+            </SyncStatusContext.Provider>
+          </AuthAppContext.Provider>
+        </UnreadNotificationsContext.Provider>
+      </PlaybackSettingsContext.Provider>
+    </ThemeAppContext.Provider>
   );
+}
+
+export function useThemeApp() {
+  const ctx = useContext(ThemeAppContext);
+  if (!ctx) throw new Error('useThemeApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useSettingsApp() {
+  const ctx = useContext(PlaybackSettingsContext);
+  if (!ctx) throw new Error('useSettingsApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useUnreadNotifications() {
+  return useContext(UnreadNotificationsContext);
+}
+
+export function useAuthApp() {
+  const ctx = useContext(AuthAppContext);
+  if (!ctx) throw new Error('useAuthApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useSyncStatus() {
+  return useContext(SyncStatusContext);
+}
+
+export function useWatchlistApp() {
+  const ctx = useContext(WatchlistStateContext);
+  if (!ctx) throw new Error('useWatchlistApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useWatchlistActions() {
+  const ctx = useContext(WatchlistActionsContext);
+  if (!ctx) throw new Error('useWatchlistActions must be used inside AppProvider');
+  return ctx;
+}
+
+export function useFavoritesApp() {
+  const ctx = useContext(FavoritesStateContext);
+  if (!ctx) throw new Error('useFavoritesApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useFavoriteActions() {
+  const ctx = useContext(FavoritesActionsContext);
+  if (!ctx) throw new Error('useFavoriteActions must be used inside AppProvider');
+  return ctx;
+}
+
+export function useRecentlyViewedApp() {
+  const ctx = useContext(RecentStateContext);
+  if (!ctx) throw new Error('useRecentlyViewedApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useRecentActions() {
+  const ctx = useContext(RecentActionsContext);
+  if (!ctx) throw new Error('useRecentActions must be used inside AppProvider');
+  return ctx;
+}
+
+export function useBackupActions() {
+  const ctx = useContext(BackupActionsContext);
+  if (!ctx) throw new Error('useBackupActions must be used inside AppProvider');
+  return ctx;
+}
+
+export function useCollectionsApp() {
+  const ctx = useContext(CollectionsAppContext);
+  if (!ctx) throw new Error('useCollectionsApp must be used inside AppProvider');
+  return ctx;
+}
+
+export function useCommentLikes() {
+  const ctx = useContext(CommentLikesContext);
+  if (!ctx) throw new Error('useCommentLikes must be used inside AppProvider');
+  return ctx;
+}
+
+export function useProgressActions() {
+  const ctx = useContext(ProgressActionsContext);
+  if (!ctx) throw new Error('useProgressActions must be used inside AppProvider');
+  return ctx;
+}
+
+// Re-renders ONLY when playback progress changes for this specific animeId
+export function useAnimeProgress(animeId) {
+  const { progressRef } = useProgressActions();
+  const aid = animeId != null ? String(animeId) : '';
+  const [, setVersion] = useState(0);
+
+  useEffect(() => {
+    if (!aid) return;
+    let set = progressListenersById.get(aid);
+    if (!set) {
+      set = new Set();
+      progressListenersById.set(aid, set);
+    }
+    const cb = () => setVersion(v => (v + 1) & 0x7fffffff);
+    set.add(cb);
+    return () => {
+      const s = progressListenersById.get(aid);
+      if (s) {
+        s.delete(cb);
+        if (s.size === 0) progressListenersById.delete(aid);
+      }
+    };
+  }, [aid]);
+
+  return aid ? progressRef.current?.[aid] || null : null;
+}
+
+export function useAnimeWatchedKey(animeId) {
+  const { progressRef } = useProgressActions();
+  const aid = animeId != null ? String(animeId) : '';
+  const computeKey = () => {
+    if (!aid) return '';
+    const map = progressRef.current?.[aid];
+    if (!map) return '';
+    return Object.keys(map).filter(Boolean).sort().join(',');
+  };
+  const [watchedKey, setWatchedKey] = useState(computeKey);
+
+  useEffect(() => {
+    setWatchedKey(computeKey());
+    if (!aid) return undefined;
+    let set = watchedListenersById.get(aid);
+    if (!set) {
+      set = new Set();
+      watchedListenersById.set(aid, set);
+    }
+    const cb = () => {
+      const next = computeKey();
+      setWatchedKey((prev) => (prev === next ? prev : next));
+    };
+    set.add(cb);
+    return () => {
+      const s = watchedListenersById.get(aid);
+      if (s) {
+        s.delete(cb);
+        if (s.size === 0) watchedListenersById.delete(aid);
+      }
+    };
+  }, [aid, progressRef]);
+
+  return watchedKey;
+}
+
+// Re-renders ONLY on aggregate screens (WatchedScreen / HistoryScreen) when any episode progress updates
+export function useAllProgress() {
+  const { progressRef } = useProgressActions();
+  const [, setVersion] = useState(0);
+
+  useEffect(() => {
+    const cb = () => setVersion(v => (v + 1) & 0x7fffffff);
+    allProgressListeners.add(cb);
+    return () => { allProgressListeners.delete(cb); };
+  }, []);
+
+  return progressRef.current || {};
 }
 
 export function useApp() {
   const ctx = useContext(AppContext);
-  if (!ctx) throw new Error('useApp must be inside AppProvider');
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
   return ctx;
 }
+
+const styles = StyleSheet.create({
+  toastWrap: { position: 'absolute', left: 28, right: 28, alignItems: 'center', zIndex: 9999, elevation: 9999 },
+  toastBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: 'transparent',
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingVertical: 6,
+    paddingHorizontal: 11,
+    maxWidth: 276,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.36,
+    shadowRadius: 9,
+    elevation: 6,
+  },
+  toastDot: { width: 6, height: 6, borderRadius: 3 },
+  toastText: { ...TYPE.label, color: '#f2f2f8', fontSize: 11.5, lineHeight: 15, letterSpacing: 0, flexShrink: 1 },
+  toastActionBtn: { paddingHorizontal: 8, paddingVertical: 2.5, borderRadius: 999 },
+  toastActionText: { ...TYPE.label, fontSize: 10.5 },
+});

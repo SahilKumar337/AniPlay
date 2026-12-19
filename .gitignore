@@ -1,104 +1,44 @@
-# Logs
-logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
+# Dependencies & build outputs
+node_modules/
+.expo/
+dist/
+web-build/
+release-win/
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
-.idea
-.DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
-*.mjs
-
-# Playwright Profiles
-.playwright_profile_test_subs/
-.playwright_profile_test_subs*
-.playwright_profile/
-.playwright_profile*
-.playwright_profile_test/
-.chrome_solve_profile/
-.chrome_solve_profile*
-playwright-report/
-test-results/
-
-# Scratch/Temporary script directories
-scratch/
-
-# Scraper Backend, Server Files & API Engines (hidden from public repo)
-/api/
-my-anime-api/
-/server/
-test_py_app.py
-stop_server.bat
-stop_server.sh
-run_invisible.vbs
-test_matching_logic.mjs
-run_python_server.bat
-echovideo_page.html
-vercel.json
-Dockerfile
-
-# Android Builds and caches
-android/app/build/
-android/build/
+# Native build caches & artifacts
+.kotlin/
 android/.gradle/
-.gradle/
-capacitor-cordova-android-plugins/
-local.properties
-*.apk
-*.zip
-AniPlay-Cinematic/
+android/.cxx/
+android/build/
+android/app/build/
+android/app/.cxx/
+*.orig.*
+*.tsbuildinfo
 
-# Backups directory
-backups/
-*.broken_bak
-*.v156*
-patch.js
-core_bundle.js
-scratch_test.js
-abyss_player.html
-
-# 🔐 Firebase / Supabase Secrets — NEVER commit these!
-firebase-service-account.json
-aniplay-529fa-e0693d7e6b5c.json
-*-service-account.json
-*.serviceAccount.json
+# Secrets, signing & environment config (NEVER commit)
 .env
 .env.*
 !.env.example
-supabase/.env
-
-# 🔐 User data exports / database dumps — NEVER commit these!
-# These contain real user emails, password hashes, watchlists, and comments!
-*.csv
-*.db
-*.sqlite
-*.sqlite3
-# Exception: Allow non-user-data CSVs if explicitly needed
-# (re-add specific files with !filename.csv in local .gitignore)
-
-# 🔐 Google / Firebase service account keys & config
-*-e0693d7e6b5c.json
-*firebase-adminsdk*.json
-*serviceaccount*.json
+android/local.properties
+*.keystore
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
 google-services.json
 android/app/google-services.json
+*-service-account.json
+*firebase-adminsdk*.json
 
-# 🔐 Supabase configs, edge functions & database migrations
-supabase/
-*.sql
-slug-server/
+# Binaries & Metro
+*.apk
+*.xapk
+*.aab
+*.zip
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
