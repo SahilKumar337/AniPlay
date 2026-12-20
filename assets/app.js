@@ -1,6 +1,6 @@
 (() => {
   const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const PRIMARY_APK = 'https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk';
+  const PRIMARY_APK = 'https://github.com/SahilKumar337/AniPlay/releases/download/v5.1.0/AniPlay.apk';
   const SITE_URL = 'https://sahilkumar337.github.io/AniPlay/';
 
   const SCREENS = [
