@@ -448,6 +448,52 @@ export function isAnimeUnreleased(anime) {
   return false;
 }
 
+/**
+ * Returns true when a recently premiered MOVIE has no streamingEpisodes listed yet
+ * (typically a theatrical-only premiere awaiting digital / Blu-ray distribution).
+ */
+export function isRecentTheatricalMoviePendingDigital(anime) {
+  if (!anime || anime.format !== 'MOVIE') return false;
+  if (Array.isArray(anime.streamingEpisodes) && anime.streamingEpisodes.length > 0) return false;
+  const year = Number(anime.startDate?.year);
+  if (!year) return true;
+  const month = Number(anime.startDate?.month) || 1;
+  const day = Number(anime.startDate?.day) || 1;
+  const startMs = new Date(year, month - 1, day).getTime();
+  if (!Number.isFinite(startMs)) return false;
+  return startMs > Date.now() - (180 * 86_400_000);
+}
+
+/**
+ * Returns true only when an anime could legitimately have zero online
+ * streams yet (a recent theatrical movie pending digital release, or a
+ * brand-new release within 60 days that still has <= 1 aired episode and no
+ * official streamingEpisodes listed).
+ * Multi-episode, already-airing, and older catalog anime must NEVER be blocked.
+ */
+export function shouldCheckPrePlayAvailability(anime) {
+  if (!anime?.id) return false;
+  if (isAnimeUnreleased(anime)) return false;
+  if (isRecentTheatricalMoviePendingDigital(anime)) return true;
+
+  if (Array.isArray(anime.streamingEpisodes) && anime.streamingEpisodes.length > 0) {
+    return false;
+  }
+  const aired = getAiredEpisodeCount(anime);
+  if (aired > 1) return false;
+  if (anime.nextAiringEpisode?.episode && Number(anime.nextAiringEpisode.episode) > 2) {
+    return false;
+  }
+
+  const year = Number(anime.startDate?.year);
+  if (!year) return true;
+  const month = Number(anime.startDate?.month) || 1;
+  const day = Number(anime.startDate?.day) || 1;
+  const startMs = new Date(year, month - 1, day).getTime();
+  if (!Number.isFinite(startMs)) return false;
+  return startMs > Date.now() - (60 * 86_400_000);
+}
+
 export function getAiredEpisodeCount(anime) {
   if (!anime) return 0;
 

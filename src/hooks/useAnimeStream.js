@@ -44,6 +44,7 @@ export function useAnimeStream({
   const [loadStream, setLoadStream] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
   const [streamErr, setStreamErr] = useState(null);
+  const [streamErrCode, setStreamErrCode] = useState(null);
   const [isActiveHLS, setIsActiveHLS] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [activeServer, setActiveServer] = useState(null);
@@ -134,6 +135,7 @@ export function useAnimeStream({
 
   useEffect(() => {
     setStreamErr(null);
+    setStreamErrCode(null);
     clearAllErrorTimers();
     silentRetryCountRef.current = 0; // reset auto-retry counter on episode change
     failoverAttemptsRef.current = 0;
@@ -616,6 +618,7 @@ export function useAnimeStream({
     setActiveType(srvTrack);
     activeTypeRef.current = srvTrack;
     setStreamErr(null);
+    setStreamErrCode(null);
     setExtracting(false);
 
     const isDub = srvTrack === 'dub' || (srv.name || '').toLowerCase().includes('dub');
@@ -1146,6 +1149,7 @@ export function useAnimeStream({
     }
     lastFetchedRef.current = fetchKey;
     setStreamErr(null);
+    setStreamErrCode(null);
     setLoadStream(true);
     fetchStartTimeRef.current = Date.now();
     isScrapingRef.current = true;
@@ -1385,6 +1389,7 @@ export function useAnimeStream({
 
         const onServersFound = (partialServers, isComplete = false) => {
           setStreamErr(null);
+    setStreamErrCode(null);
           if (isComplete && lastFetchedRef.current === fetchKey) {
             if (scrapeTimeoutTimerRef.current) {
               clearTimeout(scrapeTimeoutTimerRef.current);
@@ -1834,7 +1839,8 @@ export function useAnimeStream({
             }
             isScrapingRef.current = false;
             setIsScraping(false);
-            setStreamErr('No streaming servers available for this episode.');
+            setStreamErrCode('NO_STREAM_RELEASED');
+            setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
             setExtracting(false);
             setLoadStream(false);
           }, 600);
@@ -1872,16 +1878,8 @@ export function useAnimeStream({
                 episode: Number(epParam) || null,
               }).catch(() => {});
             } else {
-              setStreamErr('No streaming servers available for this episode. Tap retry.');
-              reportAppEvent({
-                eventType: 'stream_error',
-                severity: 'high',
-                title: `No Servers Found · ${anime?.title?.english || anime?.title?.romaji || `Anime #${anime?.id}`}`,
-                body: `Ep ${epParam} (${audioTrackRef.current?.toUpperCase() || 'SUB'}) returned 0 working servers`,
-                animeId: anime?.id ? String(anime.id) : null,
-                animeTitle: anime?.title?.english || anime?.title?.romaji || '',
-                episode: Number(epParam) || null,
-              }).catch(() => {});
+              setStreamErrCode('NO_STREAM_RELEASED');
+              setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
             }
           }
         }, 10000); // 10s max wait
@@ -1993,8 +1991,19 @@ export function useAnimeStream({
     } catch (err) {
       console.error('[useAnimeStream] Error:', err);
       if (err?.message && (err.message.includes('ADULT_MODE_DISABLED') || err.message.includes('ADULT_CONTENT_DISABLED'))) {
+        setStreamErrCode('ADULT_DISABLED');
         setStreamErr('Adult (18+) content is currently disabled in the app.');
         setLoadStream(false);
+        isScrapingRef.current = false;
+        setIsScraping(false);
+        return;
+      }
+      if (err?.code === 'NO_STREAM_RELEASED') {
+        if (lastFetchedRef.current !== fetchKey || activeUrlRef.current || inFlightServerRef.current || serversRef.current.length > 0) return;
+        setStreamErrCode('NO_STREAM_RELEASED');
+        setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
+        setLoadStream(false);
+        setExtracting(false);
         isScrapingRef.current = false;
         setIsScraping(false);
         return;
@@ -2291,6 +2300,7 @@ export function useAnimeStream({
     loadStream,
     extracting,
     streamErr,
+    streamErrCode,
     isActiveHLS,
     setIsActiveHLS,
     serverSwitchToken,

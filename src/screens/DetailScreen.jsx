@@ -41,7 +41,13 @@ import {
   hasSessionEpisodeMeta,
 } from '../api/episodeMeta.js';
 import { getReminders, subscribeReminders, toggleReminder } from '../api/notifications.js';
-import { getAiredEpisodeCount, isAnimeUnreleased, checkAnimeDubFromCache } from '../utils/animeStreamUtils.js';
+import {
+  getAiredEpisodeCount,
+  isAnimeUnreleased,
+  shouldCheckPrePlayAvailability,
+  checkAnimeDubFromCache,
+} from '../utils/animeStreamUtils.js';
+import { checkAnimeStreamAvailability, evictLocalCache, getSlugMapping } from '../utils/slugMapClient.js';
 import { downloadManager } from '../utils/DownloadManager.js';
 import { shareAnimeEntry } from '../utils/shareAniPlay.js';
 import { useTransitionSettled } from '../utils/transitionGate.js';
@@ -205,6 +211,9 @@ export default function DetailScreen() {
   const [epViewMode, setEpViewMode] = useState(null);
   const [epJump, setEpJump] = useState('');
   const [epPage, setEpPage] = useState(0);
+  const [streamCheck, setStreamCheck] = useState({ animeId: null, status: null });
+  const [checkingRefresh, setCheckingRefresh] = useState(false);
+  const availAbortRef = useRef(0);
 
   const scrollAnimRef = useAnimatedRef();
   const scrollY = useScrollOffset(scrollAnimRef);
@@ -301,14 +310,82 @@ export default function DetailScreen() {
     };
   }, [anime?.id, anime?.idMal]);
 
+  const needsAvailabilityCheck = useMemo(() => shouldCheckPrePlayAvailability(anime), [anime]);
+  const savedEpCount = useMemo(() => {
+    if (!anime?.id) return 0;
+    return (downloadManager.getDownloadsList?.() || []).filter(
+      d => String(d.animeId) === String(anime.id) && d.status === 'completed'
+    ).length;
+  }, [anime?.id, downloadedSet]);
+
+  const runAvailabilityCheck = useCallback(async (forceFresh = false) => {
+    if (!anime?.id || !needsAvailabilityCheck) return;
+    const reqId = ++availAbortRef.current;
+    if (forceFresh) {
+      setCheckingRefresh(true);
+    }
+    try {
+      const res = await checkAnimeStreamAvailability(anime, { forceFresh });
+      if (availAbortRef.current !== reqId) return;
+      setStreamCheck({
+        animeId: anime.id,
+        status: res?.available === false ? 'unavailable' : 'available',
+      });
+    } catch {
+      if (availAbortRef.current === reqId) {
+        setStreamCheck({ animeId: anime.id, status: 'available' });
+      }
+    } finally {
+      if (availAbortRef.current === reqId && forceFresh) {
+        setCheckingRefresh(false);
+      }
+    }
+  }, [anime, needsAvailabilityCheck]);
+
+  useEffect(() => {
+    if (!anime?.id || !needsAvailabilityCheck || savedEpCount > 0) return undefined;
+    const reqId = ++availAbortRef.current;
+    checkAnimeStreamAvailability(anime, { forceFresh: false })
+      .then((res) => {
+        if (availAbortRef.current !== reqId) return;
+        setStreamCheck({
+          animeId: anime.id,
+          status: res?.available === false ? 'unavailable' : 'available',
+        });
+      })
+      .catch(() => {
+        if (availAbortRef.current === reqId) {
+          setStreamCheck({ animeId: anime.id, status: 'available' });
+        }
+      });
+    return () => { availAbortRef.current += 1; };
+  }, [anime, needsAvailabilityCheck, savedEpCount]);
+
+  const isUnavailableStream = Boolean(
+    anime?.id &&
+    needsAvailabilityCheck &&
+    streamCheck.animeId === anime.id &&
+    streamCheck.status === 'unavailable' &&
+    savedEpCount === 0
+  );
+  const isCheckingAvailability = Boolean(
+    anime?.id &&
+    needsAvailabilityCheck &&
+    savedEpCount === 0 &&
+    (checkingRefresh || streamCheck.animeId !== anime.id)
+  );
+  const isAwaitingInitialAvailScan = Boolean(
+    isCheckingAvailability && streamCheck.status !== 'available'
+  );
+
   const totalEps = useMemo(() => {
     if (!anime) return 1;
-    if (isAnimeUnreleased(anime)) {
+    if (isAnimeUnreleased(anime) || isUnavailableStream || isAwaitingInitialAvailScan) {
       return 0;
     }
     const aired = getAiredEpisodeCount(anime);
     return Math.max(1, aired || anime.episodes || 1);
-  }, [anime]);
+  }, [anime, isUnavailableStream, isAwaitingInitialAvailScan]);
 
   const allEps = useMemo(() => Array.from({ length: totalEps }, (_, i) => i + 1), [totalEps]);
   const watchedEps = useMemo(() => {
@@ -337,13 +414,6 @@ export default function DetailScreen() {
   }, [allEps, epJump, epPage]);
 
   const hasDub = useMemo(() => Boolean(anime?.id && checkAnimeDubFromCache(anime, 1) === true), [anime]);
-
-  const savedEpCount = useMemo(() => {
-    if (!anime?.id) return 0;
-    return (downloadManager.getDownloadsList?.() || []).filter(
-      d => String(d.animeId) === String(anime.id) && d.status === 'completed'
-    ).length;
-  }, [anime?.id, downloadedSet]);
 
   const playEpisode = useCallback((epNum) => {
     if (!anime) return;
@@ -601,23 +671,34 @@ export default function DetailScreen() {
       <View style={[styles.actionRow, isWideDetail && styles.actionRowDesktop]}>
         <PremiumButton
           title={
-            totalEps > 0
-              ? (resumeEp > 1 ? `Resume Ep ${resumeEp}` : 'Play')
-              : (reminded ? 'Coming Soon · Alert Set' : 'Coming Soon · Notify')
+            isCheckingAvailability
+              ? 'Checking Streams...'
+              : totalEps > 0
+                ? (resumeEp > 1 ? `Resume Ep ${resumeEp}` : 'Play')
+                : isUnavailableStream
+                  ? (reminded ? 'Awaiting Release · Alert Set' : 'Not Streaming Yet · Notify')
+                  : (reminded ? 'Coming Soon · Alert Set' : 'Coming Soon · Notify')
           }
           variant="primary"
           pill
           size="md"
+          disabled={isCheckingAvailability}
           isDarkMode={isDarkMode}
           accentColor={accentColor}
           leftIcon={
-            totalEps > 0 ? (
+            isCheckingAvailability ? (
+              <Clock size={16} color={theme.onAccent} />
+            ) : totalEps > 0 ? (
               <Play size={16} color={theme.onAccent} fill={theme.onAccent} />
             ) : (
               <Bell size={16} color={theme.onAccent} />
             )
           }
-          onPress={() => (totalEps > 0 ? playEpisode(resumeEp) : handleToggleReminder())}
+          onPress={() => {
+            if (isCheckingAvailability) return;
+            if (totalEps > 0) playEpisode(resumeEp);
+            else handleToggleReminder();
+          }}
           style={isWideDetail ? styles.desktopPlayBtn : { flex: 1 }}
         />
 
@@ -698,7 +779,7 @@ export default function DetailScreen() {
             {[
               anime.format ? anime.format.replace('_', ' ') : 'TV',
               anime.seasonYear || anime.startDate?.year || null,
-              totalEps > 0 ? `${anime.episodes || totalEps} eps` : 'Upcoming',
+              totalEps > 0 ? `${anime.episodes || totalEps} eps` : (isUnavailableStream ? 'Awaiting online release' : (isCheckingAvailability ? 'Checking availability...' : 'Upcoming')),
             ].filter(Boolean).join(' · ')}
           </Text>
         </View>
@@ -895,6 +976,41 @@ export default function DetailScreen() {
             </View>
           );
         }
+        if (isCheckingAvailability) {
+          return (
+            <View style={{ paddingHorizontal: padH, paddingVertical: 24, minHeight: 224, alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+              <Clock size={26} color={theme.textMuted} />
+              <Text style={[TYPE.bodyCompact, { color: theme.textPrimary, textAlign: 'center', fontFamily: FONTS.sansBold }]}>
+                Scanning Streaming Servers...
+              </Text>
+              <Text style={[TYPE.bodyCompact, { color: theme.textMuted, textAlign: 'center', maxWidth: 320 }]}>
+                Checking available servers and episodes before loading playback.
+              </Text>
+            </View>
+          );
+        }
+        if (isUnavailableStream) {
+          return (
+            <View style={{ paddingHorizontal: padH, paddingVertical: 24, minHeight: 224, alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+              <Clock size={26} color={theme.textMuted} />
+              <Text style={[TYPE.bodyCompact, { color: theme.textPrimary, textAlign: 'center', fontFamily: FONTS.sansBold }]}>
+                {anime?.format === 'MOVIE' ? 'Awaiting Streaming Release' : 'No Streaming Servers Available Yet'}
+              </Text>
+              <Text style={[TYPE.bodyCompact, { color: theme.textMuted, textAlign: 'center', maxWidth: 320 }]}>
+                No online source has uploaded this {anime?.format === 'MOVIE' ? 'movie' : 'title'} yet (common for recent theater releases &amp; new announcements).
+              </Text>
+              <PremiumPill
+                label={checkingRefresh ? 'Checking...' : 'Check Again'}
+                active
+                variant="soft"
+                size="sm"
+                isDarkMode={isDarkMode}
+                accentColor={accentColor}
+                onPress={() => runAvailabilityCheck(true)}
+              />
+            </View>
+          );
+        }
         return (
           <View style={{ paddingHorizontal: padH, paddingVertical: 28, minHeight: 224, alignItems: 'center', justifyContent: 'center' }}>
             <Text style={[TYPE.bodyCompact, { color: theme.textMuted }]}>
@@ -990,6 +1106,8 @@ export default function DetailScreen() {
       activeTab,
       allEps.length,
       loading,
+      isUnavailableStream,
+      isCheckingAvailability,
     ]
   );
 
@@ -1020,6 +1138,10 @@ export default function DetailScreen() {
       isDarkMode,
       navigation,
       characters.length,
+      isUnavailableStream,
+      isCheckingAvailability,
+      checkingRefresh,
+      runAvailabilityCheck,
     ]
   );
 
@@ -1106,8 +1228,24 @@ export default function DetailScreen() {
           <RefreshControl
             refreshing={refreshing}
             onRefresh={async () => {
+              if (anime?.id) {
+                evictLocalCache(anime.id);
+              }
               const tasks = [refresh()];
               if (anime?.id) {
+                if (needsAvailabilityCheck) {
+                  tasks.push(runAvailabilityCheck(true));
+                } else {
+                  tasks.push(
+                    getSlugMapping(anime.id, {
+                      title: anime?.title?.english || anime?.title?.romaji,
+                      english: anime?.title?.english,
+                      romaji: anime?.title?.romaji,
+                      format: anime?.format,
+                      isMovie: anime?.format === 'MOVIE',
+                    }).catch(() => null)
+                  );
+                }
                 tasks.push(
                   fetchEpisodeMetadata(anime.id, anime.idMal || null, true)
                     .then((meta) => { if (meta) setEpisodeMeta(meta); })

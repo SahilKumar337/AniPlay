@@ -336,16 +336,18 @@ export default function AdminDashboardScreen() {
       <View style={{ paddingHorizontal: padH, paddingBottom: 10 }}>
         <SlidingSegmentedPill
           options={[
-            { label: 'Feed' },
-            { label: ticketCounts.open > 0 ? `Inbox (${ticketCounts.open})` : 'Inbox' },
-            { label: 'Users' },
-            { label: 'Alerts' },
+            { key: '0', label: 'Feed' },
+            { key: '1', label: ticketCounts.open > 0 ? `Inbox (${ticketCounts.open})` : 'Inbox' },
+            { key: '2', label: 'Users' },
+            { key: '3', label: 'Alerts' },
           ]}
-          selectedIndex={activeTab}
-          onSelect={(idx) => {
+          activeKey={String(activeTab)}
+          onSelect={(key) => {
             haptic.selection();
-            setActiveTab(idx);
+            const next = Number(key);
+            if (Number.isFinite(next)) setActiveTab(next);
           }}
+          theme={theme}
           isDarkMode={isDarkMode}
           accentColor={accentColor}
         />

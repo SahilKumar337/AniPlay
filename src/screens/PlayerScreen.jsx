@@ -21,6 +21,7 @@ import {
   ArrowLeft,
   RefreshCw,
   AlertCircle,
+  Clock,
   Play,
   ChevronLeft,
   ChevronRight,
@@ -451,6 +452,7 @@ export default function PlayerScreen({ route, navigation }) {
     isScraping,
     extracting,
     streamErr,
+    streamErrCode,
     activeServer,
   } = useAnimeStream({
     anime: isOffline ? null : anime,
@@ -1002,11 +1004,20 @@ export default function PlayerScreen({ route, navigation }) {
             >
               <ArrowLeft size={18} color="#fff" />
             </FloatingCircleButton>
-            <AlertCircle size={30} color="#ef4444" />
+            {streamErrCode === 'NO_STREAM_RELEASED' ? (
+              <>
+                <View style={[styles.noStreamBadge, { backgroundColor: hexToRgba(accentColor, 0.16), borderColor: hexToRgba(accentColor, 0.36) }]}>
+                  <Clock size={24} color={accentColor} />
+                </View>
+                <Text style={styles.errHeadline}>Not Available to Stream Yet</Text>
+              </>
+            ) : (
+              <AlertCircle size={30} color="#ef4444" />
+            )}
             <Text style={styles.errSub} numberOfLines={3}>{streamErr}</Text>
             <View style={styles.errActionRow}>
               <PremiumButton
-                title="Retry"
+                title={streamErrCode === 'NO_STREAM_RELEASED' ? 'Check Again' : 'Retry'}
                 variant="primary"
                 pill
                 size="sm"
@@ -1015,6 +1026,17 @@ export default function PlayerScreen({ route, navigation }) {
                 leftIcon={<RefreshCw size={14} color="#fff" />}
                 onPress={retryStream}
               />
+              {streamErrCode === 'NO_STREAM_RELEASED' ? (
+                <PremiumButton
+                  title="Go Back"
+                  variant="glass"
+                  pill
+                  size="sm"
+                  isDarkMode
+                  accentColor={accentColor}
+                  onPress={beginClosePlayer}
+                />
+              ) : null}
               {hasEnglishDub && audioTrack !== 'dub' ? (
                 <PremiumButton
                   title="Try DUB"
@@ -1409,6 +1431,20 @@ const styles = StyleSheet.create({
     color: 'rgba(242,242,248,0.7)',
     textAlign: 'center',
     maxWidth: 280,
+  },
+  errHeadline: {
+    ...TYPE.sectionTitle,
+    fontSize: 15,
+    color: '#ffffff',
+    textAlign: 'center',
+  },
+  noStreamBadge: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   errActionRow: {
     flexDirection: 'row',

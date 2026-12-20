@@ -4,7 +4,7 @@ import { resolveStableDeviceId } from '../utils/deviceHeartbeat.js';
 import { supabase } from './supabase.js';
 
 const WORKER_API_URL = 'https://aniplay-slugmap.skr246357.workers.dev';
-const APP_VERSION = require('../../app.json')?.expo?.version || '5.0.0';
+const APP_VERSION = require('../../app.json')?.expo?.version || '5.1.0';
 const ADMIN_PREFS_STORAGE_KEY = 'aniplay_admin_prefs_v1';
 const MY_TICKETS_CACHE_KEY = 'aniplay_my_feedback_tickets_v1';
 
@@ -409,6 +409,7 @@ export async function triggerNativeAdminPollNow() {
 
 /**
  * Fallback live watcher against Supabase comments & public_profiles for Admin APK.
+ * Catches activity even from v5.0.0 users before they update to v5.1.0!
  */
 const SUPA_LAST_SEEN_KEY = 'aniplay_admin_supa_cursor_v1';
 

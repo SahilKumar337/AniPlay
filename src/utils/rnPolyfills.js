@@ -1,5 +1,6 @@
 import 'react-native-url-polyfill/auto';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import CryptoJS from 'crypto-js';
 import { Capacitor, readLegacyCapacitorStorage } from './nativeHttp.js';
 import { getJsiKvStore } from './cppEngine.js';
 import { CAP_MIGRATION_FLAG, applyLegacyCapacitorMigration } from './legacyCapacitorMigrator.js';
@@ -470,15 +471,78 @@ if (typeof globalThis.atob !== 'function') {
   };
 }
 
-// randomUUID fallback
+// UTF-8 TextEncoder fallback (ensures PKCE SHA-256 works in all Hermes builds)
+if (typeof globalThis.TextEncoder !== 'function') {
+  globalThis.TextEncoder = class TextEncoder {
+    encode(input = '') {
+      const str = unescape(encodeURIComponent(String(input)));
+      const out = new Uint8Array(str.length);
+      for (let i = 0; i < str.length; i++) {
+        out[i] = str.charCodeAt(i);
+      }
+      return out;
+    }
+  };
+}
+
+// WebCrypto polyfill (getRandomValues + subtle.digest SHA-256 + randomUUID)
+// Required by @supabase/auth-js PKCE Sign Up & Password Recovery on React Native Hermes.
 if (typeof globalThis.crypto === 'undefined') {
   globalThis.crypto = {};
 }
+if (typeof globalThis.crypto.getRandomValues !== 'function') {
+  let rngState = ((Date.now() ^ 0x9e3779b9) >>> 0) || 0x6d2b79f5;
+  globalThis.crypto.getRandomValues = (typedArray) => {
+    if (!typedArray || !ArrayBuffer.isView(typedArray)) {
+      throw new TypeError('Expected a TypedArray argument in crypto.getRandomValues');
+    }
+    const bytes = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+    const perfNow = typeof globalThis.performance?.now === 'function' ? Math.floor(globalThis.performance.now() * 1000) : Date.now();
+    rngState = (rngState ^ perfNow ^ ((Math.random() * 0x100000000) >>> 0)) >>> 0;
+    for (let i = 0; i < bytes.length; i++) {
+      rngState ^= rngState << 13;
+      rngState ^= rngState >>> 17;
+      rngState ^= rngState << 5;
+      const rnd = (rngState ^ ((Math.random() * 256) | 0)) & 0xff;
+      bytes[i] = rnd;
+    }
+    return typedArray;
+  };
+}
+if (typeof globalThis.crypto.subtle === 'undefined' || typeof globalThis.crypto.subtle.digest !== 'function') {
+  const existingSubtle = typeof globalThis.crypto.subtle === 'object' && globalThis.crypto.subtle ? globalThis.crypto.subtle : {};
+  globalThis.crypto.subtle = {
+    ...existingSubtle,
+    digest: async (algorithm, data) => {
+      const algName = (typeof algorithm === 'string' ? algorithm : algorithm?.name || '').toUpperCase();
+      if (algName !== 'SHA-256') {
+        throw new Error(`Unsupported digest algorithm in polyfill: ${algName || 'unknown'}`);
+      }
+      const view = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+      const words = [];
+      for (let i = 0; i < view.length; i++) {
+        words[i >>> 2] |= view[i] << (24 - (i % 4) * 8);
+      }
+      const wordArray = CryptoJS.lib.WordArray.create(words, view.length);
+      const hashWords = CryptoJS.SHA256(wordArray);
+      const sigBytes = hashWords.sigBytes;
+      const out = new Uint8Array(sigBytes);
+      for (let i = 0; i < sigBytes; i++) {
+        out[i] = (hashWords.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+      }
+      return out.buffer;
+    },
+  };
+}
 if (typeof globalThis.crypto.randomUUID !== 'function') {
-  globalThis.crypto.randomUUID = () =>
-    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-      const r = (Math.random() * 16) | 0;
-      const v = c === 'x' ? r : (r & 0x3) | 0x8;
-      return v.toString(16);
-    });
+  globalThis.crypto.randomUUID = () => {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
 }

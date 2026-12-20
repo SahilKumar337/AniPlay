@@ -2633,7 +2633,14 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
     }
 
     if (combinedServers.length === 0) {
-      throw new Error(`Failed to resolve any video servers. Details:\n${errors.join('\n')}`);
+      const hasTransientOutage = errors.some((msg) =>
+        /(timeout|timed out|network|econn|http 5\d\d|http 429|cloudflare|sqlstate|failed to fetch|proxy)/i.test(String(msg || ''))
+      );
+      const err = new Error(`Failed to resolve any video servers. Details:\n${errors.join('\n')}`);
+      if (!hasTransientOutage) {
+        err.code = 'NO_STREAM_RELEASED';
+      }
+      throw err;
     }
 
     const isPartial = raceWinner === 'eager' && !allPrimarySettled;

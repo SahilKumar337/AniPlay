@@ -42,7 +42,7 @@ import {
   getDeviceOsSummary,
 } from '../api/adminService.js';
 
-const APP_VERSION = require('../../app.json')?.expo?.version || '5.0.0';
+const APP_VERSION = require('../../app.json')?.expo?.version || '5.1.0';
 
 const CATEGORIES = [
   { id: 'broken_stream', label: 'Broken Stream', Icon: Film },
@@ -78,6 +78,18 @@ export default function HelpFeedbackScreen() {
 
   const initialTab = params.initialTab === 'tickets' ? 1 : 0;
   const [activeTab, setActiveTab] = useState(initialTab);
+
+  useEffect(() => {
+    if (params.initialTab === 'tickets') {
+      const id = requestAnimationFrame(() => setActiveTab(1));
+      return () => cancelAnimationFrame(id);
+    }
+    if (params.initialTab === 'send') {
+      const id = requestAnimationFrame(() => setActiveTab(0));
+      return () => cancelAnimationFrame(id);
+    }
+    return undefined;
+  }, [params.initialTab]);
 
   const [category, setCategory] = useState(() => params.initialCategory || 'feedback');
   const [subject, setSubject] = useState(() => params.initialSubject || '');
@@ -194,14 +206,19 @@ export default function HelpFeedbackScreen() {
       <View style={{ paddingHorizontal: padH, paddingBottom: 10 }}>
         <SlidingSegmentedPill
           options={[
-            { label: 'Send Report' },
-            { label: tickets.length > 0 ? `My Tickets (${tickets.length}${replyCount > 0 ? ` · ${replyCount} reply` : ''})` : 'My Tickets' },
+            { key: 'report', label: 'Send Report' },
+            { key: 'tickets', label: tickets.length > 0 ? `My Tickets (${tickets.length}${replyCount > 0 ? ` · ${replyCount} reply` : ''})` : 'My Tickets' },
           ]}
-          selectedIndex={activeTab}
-          onSelect={(idx) => {
+          activeKey={activeTab === 1 ? 'tickets' : 'report'}
+          onSelect={(key) => {
             haptic.selection();
-            setActiveTab(idx);
+            const nextIdx = key === 'tickets' ? 1 : 0;
+            setActiveTab(nextIdx);
+            if (nextIdx === 1) {
+              loadTickets(false);
+            }
           }}
+          theme={theme}
           isDarkMode={isDarkMode}
           accentColor={accentColor}
         />

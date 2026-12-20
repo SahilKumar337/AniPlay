@@ -27,6 +27,7 @@ import {
 const SLUG_MAP_API = 'https://aniplay-slugmap.skr246357.workers.dev';
 const LS_KEY = 'aniplay_slugmap_v1';
 const LS_TTL = 24 * 60 * 60 * 1000; // 24h local cache
+const UNAVAILABLE_TTL = 30 * 60 * 1000; // 30m local negative cache for unreleased streams
 const inFlightRequests = new Map();
 
 // ─── Primary API ──────────────────────────────────────────────────────────────
@@ -137,9 +138,20 @@ export async function getSlugMapping(anilistId, targetMeta = null) {
 
     const validated = validateSlugs(data);
 
-    // Cache locally if we have a real result
+    // Cache locally if we have a real result (verified/partial 24h, unavailable 30m)
     if (validated && (validated.status === 'verified' || validated.status === 'partial')) {
-      setLocalCache(anilistId, validated);
+      setLocalCache(anilistId, validated, LS_TTL);
+    } else if (data && (data.status === 'unavailable' || data.streamAvailable === false)) {
+      setLocalCache(anilistId, {
+        anilistId,
+        malId: data.malId || null,
+        neko: null,
+        koto: null,
+        kotoId: null,
+        waves: null,
+        status: 'unavailable',
+        streamAvailable: false,
+      }, UNAVAILABLE_TTL);
     }
 
     return validated;
@@ -151,6 +163,67 @@ export async function getSlugMapping(anilistId, targetMeta = null) {
   })();
   inFlightRequests.set(reqKey, fetchPromise);
   return fetchPromise;
+}
+
+/**
+ * Checks whether an anime currently has at least one verified streaming source
+ * via the edge slug resolver. Fails open (`available: true, checked: false`)
+ * on transient network errors so offline/poor connections never falsely block play.
+ */
+export async function checkAnimeStreamAvailability(anime, { forceFresh = false } = {}) {
+  const anilistId = anime?.id;
+  if (!anilistId) return { available: true, checked: false, status: 'unknown' };
+
+  const hardcoded = INDUSTRY_MAPPINGS[String(anilistId)];
+  if (hardcoded && (hardcoded.neko || hardcoded.koto || hardcoded.waves || hardcoded.dekho || hardcoded.salt)) {
+    return { available: true, checked: true, status: 'verified' };
+  }
+
+  if (!forceFresh) {
+    const cached = getLocalCache(anilistId);
+    if (cached) {
+      if (cached.status === 'unavailable' || cached.streamAvailable === false) {
+        return { available: false, checked: true, status: 'unavailable', cached: true };
+      }
+      if (cached.streamAvailable === true || cached.neko || cached.koto || cached.waves || cached.dekho || cached.salt) {
+        return { available: true, checked: true, status: cached.status || 'verified', cached: true };
+      }
+    }
+  }
+
+  try {
+    const qs = forceFresh ? '?live=1&fresh=1' : '?live=1';
+    const res = await fetchWithTimeout(`${SLUG_MAP_API}/slug/${anilistId}${qs}`, {}, forceFresh ? 9000 : 5500);
+    if (!res.ok) return { available: true, checked: false, status: 'unknown' };
+    const data = await res.json();
+
+    if (data && (data.status === 'unavailable' || data.streamAvailable === false)) {
+      setLocalCache(anilistId, {
+        anilistId,
+        malId: data.malId || null,
+        neko: null,
+        koto: null,
+        kotoId: null,
+        waves: null,
+        status: 'unavailable',
+        streamAvailable: false,
+      }, UNAVAILABLE_TTL);
+      return { available: false, checked: true, status: 'unavailable' };
+    }
+
+    if (data && (data.streamAvailable === true || data.neko || data.koto || data.waves || data.dekho || data.salt)) {
+      const validated = validateWorkerSlugs(anilistId, data, {
+        title: anime?.title?.english || anime?.title?.romaji,
+        english: anime?.title?.english,
+        romaji: anime?.title?.romaji,
+        format: anime?.format,
+        isMovie: anime?.format === 'MOVIE',
+      });
+      if (validated) setLocalCache(anilistId, validated, LS_TTL);
+      return { available: true, checked: true, status: data.status || 'verified' };
+    }
+  } catch { }
+  return { available: true, checked: false, status: 'unknown' };
 }
 
 /**
@@ -178,7 +251,9 @@ export async function batchPrefetchMappings(anilistIds) {
     // Cache all results
     for (const [id, mapping] of Object.entries(data.results || {})) {
       if (mapping.status === 'verified' || mapping.status === 'partial') {
-        setLocalCache(parseInt(id), mapping);
+        setLocalCache(parseInt(id, 10), mapping, LS_TTL);
+      } else if (mapping.status === 'unavailable' || mapping.streamAvailable === false) {
+        setLocalCache(parseInt(id, 10), mapping, UNAVAILABLE_TTL);
       }
     }
   } catch {}
@@ -632,11 +707,11 @@ function getLocalCache(anilistId) {
   } catch { return null; }
 }
 
-function setLocalCache(anilistId, data) {
+function setLocalCache(anilistId, data, ttlMs = LS_TTL) {
   try {
     localStorage.setItem(`${LS_KEY}_${anilistId}`, JSON.stringify({
       data,
-      exp: Date.now() + LS_TTL
+      exp: Date.now() + ttlMs
     }));
   } catch {}
 }

@@ -739,16 +739,35 @@ export function FloatingCircleButton({
 export function SlidingSegmentedPill({
   options = [],
   activeKey,
+  selectedIndex,
   onSelect,
   accentColor = '#6C63FF',
   theme,
+  isDarkMode,
   style,
 }) {
   const reducedMotion = useReducedMotion();
   const [trackWidth, setTrackWidth] = useState(0);
-  const activeIdx = Math.max(0, options.findIndex(o => o.key === activeKey));
+  const usesIndexMode = activeKey === undefined && typeof selectedIndex === 'number';
+  const normalizedOptions = useMemo(
+    () =>
+      options.map((o, idx) => ({
+        ...o,
+        _resolvedKey: o?.key !== undefined ? o.key : idx,
+        _idx: idx,
+      })),
+    [options]
+  );
+  const effectiveKey = usesIndexMode ? selectedIndex : activeKey;
+  const activeIdx = useMemo(() => {
+    if (usesIndexMode) {
+      return Math.max(0, Math.min(normalizedOptions.length - 1, selectedIndex));
+    }
+    const found = normalizedOptions.findIndex(o => o._resolvedKey === effectiveKey);
+    return Math.max(0, found);
+  }, [usesIndexMode, selectedIndex, normalizedOptions, effectiveKey]);
 
-  const count = Math.max(1, options.length);
+  const count = Math.max(1, normalizedOptions.length);
   const innerW = Math.max(0, trackWidth - 8);
   const segW = innerW / count;
   const targetX = segW > 0 ? activeIdx * segW : 0;
@@ -778,9 +797,9 @@ export function SlidingSegmentedPill({
 
   const handleScrubCommitRef = useRef(null);
   handleScrubCommitRef.current = (idx) => {
-    const target = options[idx];
-    if (target && target.key !== activeKey) {
-      onSelect?.(target.key);
+    const target = normalizedOptions[idx];
+    if (target && target._resolvedKey !== effectiveKey) {
+      onSelect?.(usesIndexMode && target.key === undefined ? target._idx : target._resolvedKey);
     }
   };
   const commitFromWorklet = useCallback((idx) => {
@@ -851,7 +870,7 @@ export function SlidingSegmentedPill({
     ],
   }));
 
-  const isDark = theme?.bgDeep !== '#F3F4F8';
+  const isDark = typeof isDarkMode === 'boolean' ? isDarkMode : theme?.bgDeep !== '#F3F4F8';
   const palette = theme?.wellBg ? theme : getThemePalette(isDark, accentColor);
   const activeTextColor = getLuminance(palette.accent) > 0.62 ? '#0B0D14' : '#FFFFFF';
 
@@ -888,22 +907,23 @@ export function SlidingSegmentedPill({
           />
         ) : null}
 
-        {options.map(opt => {
-          const active = opt.key === activeKey;
+        {normalizedOptions.map(opt => {
+          const active = opt._resolvedKey === effectiveKey;
           return (
             <SpringPressable
-              key={opt.key}
+              key={String(opt._resolvedKey)}
               scaleTo={0.96}
               hapticIn={active ? null : 'selection'}
               onPress={() => {
-                if (opt.key !== activeKey) {
-                  onSelect?.(opt.key);
+                if (opt._resolvedKey !== effectiveKey) {
+                  onSelect?.(usesIndexMode && opt.key === undefined ? opt._idx : opt._resolvedKey);
                 }
               }}
               style={segStyles.item}
             >
               <Text
                 numberOfLines={1}
+                ellipsizeMode="tail"
                 style={{
                   ...TYPE.label,
                   color: active ? activeTextColor : palette.textSecondary,

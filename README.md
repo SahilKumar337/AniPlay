@@ -1,11 +1,11 @@
 # 🎬 AniPlay — Native 120Hz Android Anime Client
 
-AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming client for Android (`v5.0.0`), powered by **React Native New Architecture (Fabric & Hermes)**, **C++ JSI**, **Android Media3 ExoPlayer**, **Cloudflare Workers**, and **Supabase Cloud Sync**.
+AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming client for Android (`v5.1.0`), powered by **React Native New Architecture (Fabric & Hermes)**, **C++ JSI**, **Android Media3 ExoPlayer**, **Cloudflare Workers**, and **Supabase Cloud Sync**.
 
 <p align="center">
-  <a href="https://sahilkumar337.github.io/AniPlay/"><strong>⬇️ Quick Download Latest APK (v5.0.0 · 66.3 MB)</strong></a>
+  <a href="https://sahilkumar337.github.io/AniPlay/"><strong>⬇️ Quick Download Latest APK (v5.1.0 · 66.4 MB)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0"><strong>📦 GitHub Release v5.0.0</strong></a>
+  <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.1.0"><strong>📦 GitHub Release v5.1.0</strong></a>
 </p>
 
 ---
@@ -26,7 +26,7 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 
 ---
 
-## 🌟 Key Features (`v5.0.0`)
+## 🌟 Key Features (`v5.1.0`)
 
 * **⚡ Rebuilt Native 120Hz Engine:** Powered by React Native `0.88.1` (Fabric & Hermes), **Reanimated 4**, **FlashList**, and a custom **C++ JSI** storage/search engine (`AniPlayEngineJSI`) for instant launches and smooth 120Hz scrolling.
 * **🎬 Android Media3 ExoPlayer Pipeline:** Supports **Picture-in-Picture (PiP)**, background playback audio, pitch-safe `0.25x–4.0x` playback speeds, smart bandwidth prioritization on slow mobile networks, and sticky **SUB / DUB** track locking.
@@ -49,7 +49,7 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 
 ## 📲 Installation
 
-1. Open **[AniPlay Download Page](https://sahilkumar337.github.io/AniPlay/)** (or download **`AniPlay.apk`** directly from **[v5.0.0 Releases](https://github.com/SahilKumar337/AniPlay/releases/tag/v5.0.0)**).
+1. Open **[AniPlay Download Page](https://sahilkumar337.github.io/AniPlay/)** (or download **`AniPlay.apk`** directly from **[v5.1.0 Releases](https://github.com/SahilKumar337/AniPlay/releases/tag/v5.1.0)**).
 2. Tap the downloaded APK — existing **`v1.6.x`** users can update **directly in place** without uninstalling (your Watchlist, Favorites, History, Episode Progress, Settings, and Login migrate automatically).
 3. If Android asks for **"Allow from this source"**, turn it **ON** and tap **Install**.
 
