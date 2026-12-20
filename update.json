@@ -5,12 +5,17 @@
   "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.1.0/AniPlay.apk",
   "releasePageUrl": "https://sahilkumar337.github.io/AniPlay/",
   "forceUpdate": true,
-  "changelog": "AniPlay v5.1.0 — Auth PKCE Fix, Help & Feedback Tickets & Smarter Stream Detection",
+  "changelog": "AniPlay v5.1.0 — Rebuilt 120Hz Native Engine, Media3 Player, Auth & Feedback Ticket Fixes & Zero-Loss v1.6.1 Upgrade",
   "changelogItems": [
-    "💡 Tip: First connection takes ~10-20s at 0%. If asked to 'Allow from this source', turn it ON then tap Update Now once more (or use the link below).",
-    "🔐 Auth Fix: Resolved 'undefined is not a function' crash on Sign Up and Forgot Password with full Hermes S256 PKCE crypto support.",
-    "🎫 Help & Feedback Fix: Fixed the 'My Tickets' tab switcher so users can view submitted reports and direct Aniplay DEV replies.",
-    "🛡️ Smarter Stream & Refresh Handling: Multi-episode and ongoing shows stay playable on refresh while unreleased theatrical movies show accurate availability."
+    "💡 Update Tip: First connection takes ~10–20s at 0%. If Android asks to 'Allow from this source', turn it ON then tap Update Now once more (or use the release link below).",
+    "🚀 Rebuilt Native 120Hz Engine (v5.0 → v5.1): Complete rewrite on React Native Fabric & Hermes with C++ JSI storage for instant startup and smooth 120Hz scrolling.",
+    "🎬 Android Media3 Player: Picture-in-Picture (PiP), background audio, pitch-safe 0.25x–4.0x speed, Live Sub Sync delay offset, custom subtitle styling & SUB/DUB server switching.",
+    "📥 Clean Offline MP4 + .srt Downloads: Remuxes streams into synced MP4 files with external .srt captions and saves directly to your phone's Videos gallery.",
+    "🔐 Fixed Sign Up & Password Reset (v5.1): Full Hermes S256 PKCE crypto support resolves login/signup errors, with Supabase cloud sync for Watchlist, History & Progress.",
+    "🎫 Direct Help & Feedback + My Tickets (v5.1): Report broken streams or bugs directly to the developer and track replies in the fixed 'My Tickets' tab.",
+    "🧠 Smarter Stream & Refresh Detection (v5.1): Ongoing & multi-episode anime keep all episodes playable on refresh while unreleased theatrical movies show accurate status.",
+    "📅 Global Schedule & Reminders: Automatic local timezone broadcast countdowns, unread release alerts & per-anime notifications.",
+    "🔄 Zero-Loss v1.6.1 Upgrade: Signed universal APK (arm64 + armv7 + x86_64) installs in place over v1.6.1 & v5.0.0 and auto-migrates your Watchlist, Favorites, History, Progress, Settings & Login."
   ],
   "domains": {
     "neko": "https://anineko.es",
