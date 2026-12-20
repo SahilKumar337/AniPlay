@@ -1,16 +1,16 @@
 {
-  "latestVersion": "5.0.0",
-  "versionCode": 500,
+  "latestVersion": "5.1.0",
+  "versionCode": 510,
   "apkUrl": "https://sahilkumar337.github.io/AniPlay/",
-  "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.0.0/AniPlay.apk",
+  "directApkUrl": "https://github.com/SahilKumar337/AniPlay/releases/download/v5.1.0/AniPlay.apk",
   "releasePageUrl": "https://sahilkumar337.github.io/AniPlay/",
   "forceUpdate": true,
-  "changelog": "AniPlay v5.0.0 — Rebuilt Native 120Hz Engine, Media3 Player & Seamless Upgrade",
+  "changelog": "AniPlay v5.1.0 — Auth PKCE Fix, Help & Feedback Tickets & Smarter Stream Detection",
   "changelogItems": [
     "💡 Tip: First connection takes ~10-20s at 0%. If asked to 'Allow from this source', turn it ON then tap Update Now once more (or use the link below).",
-    "🚀 Rebuilt Native Engine: 120Hz UI, Media3 player with PiP, 0.25x–4.0x speed fix & synced MP4 + .srt gallery downloads",
-    "🔄 Zero-Loss Upgrade: Auto-migrates your Watchlist, Favorites, History, Progress, Settings & Cloud Login from v1.6.x",
-    "🛡️ Universal APK (arm64 + armv7): Signed for in-place upgrade over v1.6.1 with improved instant auto-updater"
+    "🔐 Auth Fix: Resolved 'undefined is not a function' crash on Sign Up and Forgot Password with full Hermes S256 PKCE crypto support.",
+    "🎫 Help & Feedback Fix: Fixed the 'My Tickets' tab switcher so users can view submitted reports and direct Aniplay DEV replies.",
+    "🛡️ Smarter Stream & Refresh Handling: Multi-episode and ongoing shows stay playable on refresh while unreleased theatrical movies show accurate availability."
   ],
   "domains": {
     "neko": "https://anineko.es",
