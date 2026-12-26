@@ -55,6 +55,7 @@ object AniPlayAdminMonitor {
 
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
+      .dns(AniPlayResilientDns)
       .connectTimeout(8, TimeUnit.SECONDS)
       .readTimeout(10, TimeUnit.SECONDS)
       .retryOnConnectionFailure(true)

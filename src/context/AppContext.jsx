@@ -193,7 +193,7 @@ export const DEFAULT_SETTINGS = {
   accentColor: '#6C63FF',
   darkMode: true,
   downloadQuality: '720p',
-  preferredServer: 'Server 1',
+  preferredServer: 'S1',
   subtitleFontSize: 17,
   subtitleColor: '#FFFFFF',
   subtitleBgOpacity: 0.65,

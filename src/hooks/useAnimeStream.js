@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, startTransition } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Capacitor } from '../utils/nativeHttp.js';
 import { getAniNekoServers, getCachedServers, saveCachedServers, updateCachedEpisodeServer, resolvePlaceholderServer, getServerSortPriority, resolveSingleServer, isDirectStreamUrl, getEpisodeSubtitles, saveEpisodeSubtitles, fetchSubtitlesForEpisode, checkIsAdultAnime, invalidateStreamCache, invalidateServerStreamCache, getPersistedSlug, isCrossEpisodeDuplicate, markStreamUrlDead, isStreamUrlDead, markUrlCooldown, isUrlOnCooldown, markServerCooldown, isServerOnCooldown, clearServerCooldown, rankWorkingServers, filterWorkingServers, prefetchNextEpisode, prefetchM3U8AndFirstSegment } from '../api/stream';
 import { extractWavesDirectStream } from '../api/scrapers';
@@ -115,6 +115,7 @@ export function useAnimeStream({
   const lastFailoverAtRef = useRef(0);
   const lastFailoverKeyRef = useRef('');
   const failoverAttemptsRef = useRef(0);
+  const hasEverPlayedRef = useRef(false);
   const stalledHostsRef = useRef(new Map());
   const isHostStalled = useCallback((host) => {
     if (!host) return false;
@@ -631,6 +632,8 @@ export function useAnimeStream({
       clearServerCooldown(srv, epCtxNow);
       stalledHostsRef.current.clear();
       failoverAttemptsRef.current = 0;
+      lastFailoverKeyRef.current = '';
+      lastFailoverAtRef.current = 0;
       srv = { ...srv, _failed: false, _cooldownUntil: 0 };
       if (wasOnCooldown) {
         srv.videoUrl = '';
@@ -649,7 +652,7 @@ export function useAnimeStream({
     setServerSwitchToken(token);
     inFlightServerRef.current = srvKey;
     inFlightServerTimeRef.current = Date.now();
-    currentPriorityRef.current = getServerSortPriority(srv.name, srv.type, srv.isHLS);
+    currentPriorityRef.current = getServerSortPriority(srv.name, srv.type, srv.isHLS, srv.family);
     if (isManual) {
       if (srv?.name) {
         preferredServerRef.current = srv.name;
@@ -696,7 +699,7 @@ export function useAnimeStream({
       if (token !== serverSwitchTokenRef.current) return;
       const epCtx = `${anime?.id || ''}_ep${epParam || ''}`;
       const failedHost = getCdnHost(srv.videoUrl);
-      if (failedHost) markHostStalled(failedHost);
+      if (!isManual && failedHost) markHostStalled(failedHost);
 
       let cdUntil = 0;
       if (srv._hard404) {
@@ -768,11 +771,12 @@ export function useAnimeStream({
         setExtracting(true);
         return;
       }
-      if (!isManual && !isScrapingRef.current && srvTrack === 'sub') {
+      const subTrackExists = getTrackServers(serversRef.current.length > 0 ? serversRef.current : listToUse, 'sub').length > 0;
+      if (!isManual && !isScrapingRef.current && srvTrack === 'sub' && !hasEverPlayedRef.current && !userSelectedTrackRef.current && !subTrackExists) {
         const dubFallbackPool = rankWorkingServers(getTrackServers(serversRef.current.length > 0 ? serversRef.current : listToUse, 'dub'), epCtx);
         const readyDub = dubFallbackPool.find(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl) && !isServerOnCooldown(s, epCtx));
         if (readyDub) {
-          console.log(`[useAnimeStream] All SUB servers failed for ep ${epParam}; immediately switching to DUB ("${readyDub.name}").`);
+          console.log(`[useAnimeStream] All SUB servers unavailable for ep ${epParam}; immediately switching to DUB ("${readyDub.name}").`);
           audioTrackRef.current = 'dub';
           setAudioTrack('dub');
           showToast?.(`Subtitled stream unavailable for Episode ${epParam} — playing Dub`);
@@ -850,7 +854,18 @@ export function useAnimeStream({
         setExtracting(false);
 
         const resolvedHost = getCdnHost(resolved?.videoUrl);
-        if (!isManual && resolvedHost && isHostStalled(resolvedHost)) {
+        const hasOtherNonStalled = Boolean(
+          (Array.isArray(srv.mirrors) && srv.mirrors.some(m => {
+            const mh = getCdnHost(m?.videoUrl);
+            return (!mh || !isHostStalled(mh)) && (!m?.videoUrl || !isStreamUrlDead(m.videoUrl));
+          })) ||
+          getTrackServers(serversRef.current || [], srvTrack).some(s => {
+            if (s.name === srv.name) return false;
+            const sh = getCdnHost(s?.videoUrl);
+            return (!sh || !isHostStalled(sh)) && !isServerOnCooldown(s, epCtxNow);
+          })
+        );
+        if (!isManual && resolvedHost && isHostStalled(resolvedHost) && hasOtherNonStalled) {
           console.warn(`[useAnimeStream] Resolved mirror still points to stalled CDN (${resolvedHost}) — advancing to next distinct mirror`);
           inFlightServerRef.current = null;
           tryNextServerOrFail();
@@ -893,9 +908,10 @@ export function useAnimeStream({
           setActiveType(srvTrack);
           activeTypeRef.current = srvTrack;
           // ⚡ Never mutate audioTrack from background server resolution
-          currentPriorityRef.current = getServerSortPriority(srv.name, srvTrack, srv.isHLS);
+          currentPriorityRef.current = getServerSortPriority(srv.name, srvTrack, srv.isHLS, srv.family);
           setActiveUrl(resolved.videoUrl);
           activeUrlRef.current = resolved.videoUrl;
+          hasEverPlayedRef.current = true;
           updatePlaybackBufferState({ hasActiveUrl: true, isBuffering: true, bufferedAheadSec: 0 });
           setIsActiveHLS(isHlsStream);
           setLoadStream(false);
@@ -1012,7 +1028,7 @@ export function useAnimeStream({
       if ((!subsForSrv || subsForSrv.length === 0) && allSubtitleTracks && allSubtitleTracks.length > 0) {
         subsForSrv = allSubtitleTracks;
       }
-      const srvToSet = { ...srv, type: srvTrack, referer: effectiveReferer || srv.referer, subtitles: subsForSrv };
+      const srvToSet = { ...srv, type: srvTrack, referer: effectiveReferer || srv.referer, subtitles: subsForSrv, isPlaceholder: false };
       const isHlsStream = Boolean(srv.isHLS !== undefined ? srv.isHLS : (srv.videoUrl?.includes('.m3u8')));
       // Always merge into the latest live serversRef so servers discovered in parallel are NEVER wiped out
       const baseList = serversRef.current.length > 0 ? serversRef.current : listToUse;
@@ -1031,6 +1047,7 @@ export function useAnimeStream({
       activeTypeRef.current = srvTrack;
       setActiveUrl(srv.videoUrl);
       activeUrlRef.current = srv.videoUrl;
+      hasEverPlayedRef.current = true;
       updatePlaybackBufferState({ hasActiveUrl: true, isBuffering: true, bufferedAheadSec: 0 });
       setIsActiveHLS(isHlsStream);
       setLoadStream(false);
@@ -1148,12 +1165,16 @@ export function useAnimeStream({
           trackServers = subList;
         }
       }
+      const matchPrefSetting = (pool, rawPref) => {
+        const p = (rawPref || '').toLowerCase().replace(/\s+/g, '');
+        if (p === 's1' || p === 'server1' || p === 'anihd') return pool.find(s => s.rank === 1 || s.family === 'anihd');
+        if (p === 's2' || p === 'server2' || p === 'waves' || p === 'megavid') return pool.find(s => s.rank === 2 || s.family === 'waves');
+        if (p === 's3' || p === 'server3' || p === 'anihoshi') return pool.find(s => s.rank === 3 || s.family === 'anihoshi');
+        return null;
+      };
       const prefSetting = (settings?.preferredServer || '').toLowerCase();
       const prefName = preferredServerRef.current;
-      const prefMatch = prefName ? trackServers.find(s => s.name === prefName) : (
-        prefSetting === 'server2' ? trackServers.find(s => s.rank === 2 || s.family === 'anihd') :
-          prefSetting === 'server1' ? trackServers.find(s => s.rank === 1 || s.family === 'waves') : null
-      );
+      const prefMatch = prefName ? trackServers.find(s => s.name === prefName) : matchPrefSetting(trackServers, prefSetting);
       const chosen = prefMatch || (trackServers.length > 0 ? trackServers[0] : null);
       if (chosen) {
         setLoadStream(true);
@@ -1181,6 +1202,7 @@ export function useAnimeStream({
       // If activeUrlRef is not cleared, candidate races and eager selection for this new episode
       // will be skipped, causing the previous episode's stream to keep playing indefinitely!
       activeUrlRef.current = '';
+      hasEverPlayedRef.current = false;
       setActiveUrl('');
       setStandbyStream(null);
       activeServerRef.current = null;
@@ -1228,11 +1250,12 @@ export function useAnimeStream({
         : Boolean(settingsRef.current?.autoSelectDub);
       const pickPreferred = (pool) => {
         if (!Array.isArray(pool) || pool.length === 0) return null;
-        const prefSetting = (settingsRef.current?.preferredServer || '').toLowerCase();
+        const pKey = (settingsRef.current?.preferredServer || '').toLowerCase().replace(/\s+/g, '');
         const prefName = preferredServerRef.current;
         const matched = prefName ? pool.find(s => s.name === prefName) : (
-          prefSetting === 'server2' ? pool.find(s => s.rank === 2 || s.family === 'anihd') :
-            prefSetting === 'server1' ? pool.find(s => s.rank === 1 || s.family === 'waves') : null
+          (pKey === 's1' || pKey === 'server1' || pKey === 'anihd') ? pool.find(s => s.rank === 1 || s.family === 'anihd') :
+            (pKey === 's2' || pKey === 'server2' || pKey === 'waves' || pKey === 'megavid') ? pool.find(s => s.rank === 2 || s.family === 'waves') :
+              (pKey === 's3' || pKey === 'server3' || pKey === 'anihoshi') ? pool.find(s => s.rank === 3 || s.family === 'anihoshi') : null
         );
         return matched || pool[0];
       };
@@ -1354,11 +1377,12 @@ export function useAnimeStream({
           }
         }
         const needImmediateTrackScrape = needImmediateDubScrape || needImmediateSubScrape;
-        const prefSetting = (settings?.preferredServer || '').toLowerCase();
+        const pKey = (settings?.preferredServer || '').toLowerCase().replace(/\s+/g, '');
         const prefName = preferredServerRef.current;
         const prefMatch = prefName ? trackServers.find(s => s.name === prefName) : (
-          prefSetting === 'server2' ? trackServers.find(s => s.rank === 2 || s.family === 'anihd') :
-            prefSetting === 'server1' ? trackServers.find(s => s.rank === 1 || s.family === 'waves') : null
+          (pKey === 's1' || pKey === 'server1' || pKey === 'anihd') ? trackServers.find(s => s.rank === 1 || s.family === 'anihd') :
+            (pKey === 's2' || pKey === 'server2' || pKey === 'waves' || pKey === 'megavid') ? trackServers.find(s => s.rank === 2 || s.family === 'waves') :
+              (pKey === 's3' || pKey === 'server3' || pKey === 'anihoshi') ? trackServers.find(s => s.rank === 3 || s.family === 'anihoshi') : null
         );
         const chosen = prefMatch || (trackServers.length > 0 ? trackServers[0] : null);
         if (chosen) {
@@ -1367,8 +1391,8 @@ export function useAnimeStream({
         // If chosen is null while needImmediateDubScrape is true, do NOT play SUB first —
         // immediately run live scrapers below so DUB starts directly as soon as DUB servers arrive.
 
-        const hasS1 = enriched.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1')) && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
-        const hasS2 = enriched.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2')) && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
+        const hasS1 = enriched.some(s => (s.family === 'anihd' || s.name === 'S1') && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
+        const hasS2 = enriched.some(s => (s.family === 'waves' || s.name === 'S2') && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
         if (needImmediateTrackScrape || cached?.isPartial || !hasS1 || !hasS2) {
           awaitingBackgroundCompletion = true;
           const runBackgroundRefresh = () => {
@@ -1408,7 +1432,7 @@ export function useAnimeStream({
                 if (idx === -1) {
                   merged.push({ ...ps, name: ps.name, type: ps.type || 'sub', family: psFamily });
                 } else if (ps.isHLS && isDirectStreamUrl(ps.videoUrl) && !merged[idx].isHLS) {
-                  merged[idx] = { ...merged[idx], ...ps, family: psFamily };
+                  merged[idx] = { ...merged[idx], ...ps, isPlaceholder: false, family: psFamily };
                 }
               });
               const sorted = sortServers(merged);
@@ -1432,11 +1456,13 @@ export function useAnimeStream({
                 if (dubPool.length > 0) {
                   const dubPref = preferredServerRef.current
                     ? dubPool.find(s => s.name === preferredServerRef.current)
-                    : (prefSetting === 'server2'
-                      ? dubPool.find(s => s.rank === 2 || s.family === 'anihd')
-                      : prefSetting === 'server1'
-                        ? dubPool.find(s => s.rank === 1 || s.family === 'waves')
-                        : null);
+                    : ((pKey === 's1' || pKey === 'server1' || pKey === 'anihd')
+                      ? dubPool.find(s => s.rank === 1 || s.family === 'anihd')
+                      : (pKey === 's2' || pKey === 'server2' || pKey === 'waves' || pKey === 'megavid')
+                        ? dubPool.find(s => s.rank === 2 || s.family === 'waves')
+                        : (pKey === 's3' || pKey === 'server3' || pKey === 'anihoshi')
+                          ? dubPool.find(s => s.rank === 3 || s.family === 'anihoshi')
+                          : null);
                   const chosenDub = dubPref || dubPool[0];
                   if (chosenDub) {
                     setLoadStream(false);
@@ -1535,7 +1561,7 @@ export function useAnimeStream({
               // Replace placeholder with real discovered server
               merged[idx] = { ...merged[idx], ...ps, isPlaceholder: false, family: psFamily };
             } else if (ps.isHLS && isDirectStreamUrl(ps.videoUrl) && !merged[idx].isHLS) {
-              merged[idx] = { ...merged[idx], ...ps, family: psFamily };
+              merged[idx] = { ...merged[idx], ...ps, isPlaceholder: false, family: psFamily };
             }
           });
           const sorted = sortServers(merged, isScrapingRef.current);
@@ -1616,16 +1642,14 @@ export function useAnimeStream({
           }
           const topServer = trackServers[0];
           const topName = (topServer.name || '').toLowerCase();
-          const isTopPriorityServer = topServer.family === 'waves' || topName.includes('megavid') || topName.includes('waves') || topName.includes('server 1');
+          const isTopPriorityServer = topServer.family === 'anihd' || topName === 's1' || topName.includes('anihd') || topName.includes('megaplay');
 
-          // ── Deterministic Server 1 Priority & Fallback Engine ──
-          // User Requirement:
-          // 1. Server 1 (MegaVid / Zoko) must always be selected by default.
-          // 2. Even if Server 2 (AniHD) loads first, wait for Server 1 to finish loading.
-          // 3. If Server 1 fails or times out, then play Server 2 (AniHD / MegaPlay).
-
-          const s1 = trackServers.find(s => (s.rank === 1 || s.family === 'waves') && !isFamilyStreamContaminated(s.family || getServerFamily(s), s.videoUrl, s.referer));
-          const s2 = trackServers.find(s => (s.rank === 2 || s.family === 'anihd') && s !== s1) || trackServers.find(s => s !== s1);
+          // ── Deterministic S1 Priority & Fallback Engine (Option B) ──
+          // S1 (anihd HLS: nekotube.cc primary, bb.veloxcdn.team backup) is default #1.
+          // S2 (waves HLS: hls1.drama1.cfd primary, hls.dramahot.top / megavid backup) is #2.
+          // S3 (anihoshi MP4: cdn.anihoshi.tv) is #3 when available.
+          const s1 = trackServers.find(s => (s.rank === 1 || s.family === 'anihd') && !isFamilyStreamContaminated(s.family || getServerFamily(s), s.videoUrl, s.referer));
+          const s2 = trackServers.find(s => (s.rank === 2 || s.family === 'waves') && s !== s1) || trackServers.find(s => s !== s1);
 
           // If an active stream is already playing or user manually picked a server, do not override
           if (activeUrlRef.current || userSelectedServerRef.current) return;
@@ -1674,7 +1698,7 @@ export function useAnimeStream({
               }
             }
             const isHlsStream = Boolean(resolved.isHLS !== undefined ? resolved.isHLS : (resolved.videoUrl?.includes('.m3u8')));
-            const updatedSrv = { ...candidate, ...resolved, name: candidate.name, type: candidate.type, referer: effRef, isHLS: isHlsStream, subtitles: finalSubs, family: candFam };
+            const updatedSrv = { ...candidate, ...resolved, name: candidate.name, type: candidate.type, referer: effRef, isHLS: isHlsStream, subtitles: finalSubs, family: candFam, isPlaceholder: false };
 
             const token = ++serverSwitchTokenRef.current;
             setServerSwitchToken(token);
@@ -1717,10 +1741,8 @@ export function useAnimeStream({
             const freshEnriched = enrichDubSubtitles(updatedList, cachedSubsNow);
             serversRef.current = freshEnriched;
             const freshTracks = buildAllSubtitleTracks(freshEnriched);
-            startTransition(() => {
-              setServers(freshEnriched);
-              setAllSubtitleTracks(freshTracks);
-            });
+            setServers(freshEnriched);
+            setAllSubtitleTracks(freshTracks);
             if (!freshTracks || freshTracks.length === 0) {
               ensureEpisodeSubtitles(updatedSrv, freshTracks);
             }
@@ -1815,7 +1837,7 @@ export function useAnimeStream({
                       ...nextMirror,
                       name: s1.name,
                       displayName: s1.displayName,
-                      family: 'waves',
+                      family: s1.family || 'anihd',
                       mirrors: restMirrors
                     };
                     const withMirrorTimeout = Promise.race([
@@ -1886,20 +1908,20 @@ export function useAnimeStream({
             return;
           }
 
-          // Case 2: Server 1 has NOT arrived yet, but other servers (e.g. Server 2 / AniHD) have arrived.
-          // While scrapers are still running, wait for Server 1!
+          // Case 2: S1 has NOT arrived yet, but S2/S3 have arrived while scrapers are still running.
           if (isScrapingRef.current) {
-            const prefSetting = (settings?.preferredServer || '').toLowerCase();
-            if (prefSetting === 'server2' || prefSetting === 'anihd') {
-              const s2Target = trackServers.find(s => s.family === 'anihd' || s.rank === 2) || trackServers[0];
-              if (s2Target && !activeUrlRef.current) {
-                console.log(`[useAnimeStream] Preferred server is Server 2. Playing immediately without waiting.`);
-                selectServer(s2Target, enriched, false).catch(() => { });
+            const pKey2 = (settings?.preferredServer || '').toLowerCase().replace(/\s+/g, '');
+            if (pKey2 === 's2' || pKey2 === 'server2' || pKey2 === 'waves' || pKey2 === 'megavid' || pKey2 === 's3' || pKey2 === 'server3' || pKey2 === 'anihoshi') {
+              const targetFam = (pKey2 === 's3' || pKey2 === 'server3' || pKey2 === 'anihoshi') ? 'anihoshi' : 'waves';
+              const prefTarget = trackServers.find(s => s.family === targetFam) || trackServers[0];
+              if (prefTarget && !activeUrlRef.current) {
+                console.log(`[useAnimeStream] Preferred server is ${prefTarget.name}. Playing immediately without waiting.`);
+                selectServer(prefTarget, enriched, false).catch(() => { });
                 return;
               }
             }
             if (!server1WaitTimerRef.current) {
-              console.log('[useAnimeStream] Server 2 arrived, waiting up to 450ms for Server 1 to finish loading...');
+              console.log('[useAnimeStream] S2/S3 arrived, waiting up to 450ms for S1 to finish loading...');
               setExtracting(true);
               server1WaitTimerRef.current = setTimeout(() => {
                 server1WaitTimerRef.current = null;
@@ -1908,9 +1930,9 @@ export function useAnimeStream({
                 if (!inFlightServerRef.current) {
                   const availableServers = filterWorkingServers(serversRef.current.length > 0 ? serversRef.current : enriched);
                   const trackList = getTrackServers(availableServers, audioTrackRef.current || 'sub');
-                  const s2Target = trackList.find(s => (s.family === 'anihd' || s.rank === 2) && !isStreamUrlDead(s.videoUrl)) || trackList[0];
+                  const s2Target = trackList.find(s => (s.family === 'waves' || s.rank === 2) && !isStreamUrlDead(s.videoUrl)) || trackList[0];
                   if (s2Target && !isStreamUrlDead(s2Target.videoUrl)) {
-                    console.log(`[useAnimeStream] Server 1 wait expired (450ms). Auto-playing Server 2 (${s2Target.name}).`);
+                    console.log(`[useAnimeStream] S1 wait expired (450ms). Auto-playing fallback (${s2Target.name}).`);
                     selectServer(s2Target, availableServers, false).catch(() => { });
                     return;
                   }
@@ -2093,12 +2115,14 @@ export function useAnimeStream({
               trackServers = finalEnriched;
             }
           }
-          const prefSetting = (settings?.preferredServer || '').toLowerCase();
-          const prefMatch = prefSetting === 'server2'
-            ? trackServers.find(s => s.rank === 2 || s.family === 'anihd')
-            : prefSetting === 'server1'
-              ? trackServers.find(s => s.rank === 1 || s.family === 'waves')
-              : null;
+          const pKeyFinal = (settings?.preferredServer || '').toLowerCase().replace(/\s+/g, '');
+          const prefMatch = (pKeyFinal === 's1' || pKeyFinal === 'server1' || pKeyFinal === 'anihd')
+            ? trackServers.find(s => s.rank === 1 || s.family === 'anihd')
+            : (pKeyFinal === 's2' || pKeyFinal === 'server2' || pKeyFinal === 'waves' || pKeyFinal === 'megavid')
+              ? trackServers.find(s => s.rank === 2 || s.family === 'waves')
+              : (pKeyFinal === 's3' || pKeyFinal === 'server3' || pKeyFinal === 'anihoshi')
+                ? trackServers.find(s => s.rank === 3 || s.family === 'anihoshi')
+                : null;
           let chosen = prefMatch || (trackServers.length > 0 ? trackServers[0] : null);
           if (chosen && (chosen.name !== activeName || !activeUrlRef.current)) {
             await selectServer(chosen, finalEnriched, false);
@@ -2183,7 +2207,14 @@ export function useAnimeStream({
   const retryStream = useCallback(() => {
     if (anime && epParam) {
       invalidateStreamCache(anime, epParam);
+      if (activeServerRef.current) {
+        clearServerCooldown(activeServerRef.current, `${anime?.id || ''}_ep${epParam || ''}`);
+      }
     }
+    stalledHostsRef.current.clear();
+    failoverAttemptsRef.current = 0;
+    lastFailoverKeyRef.current = '';
+    lastFailoverAtRef.current = 0;
     silentRetryCountRef.current = 0; // reset so manual retry gets a clean slate
     lastFetchedRef.current = null;
     fetchStream();
@@ -2373,8 +2404,12 @@ export function useAnimeStream({
       }
     }
     if (curSrv) {
+      // Every candidate on this track is temporarily stalled/on cooldown — clear stale host poison
+      // so the reconnect actually hits the live stream while keeping the user's chosen language (never flipping SUB->DUB).
+      stalledHostsRef.current.clear();
+      clearServerCooldown(curSrv, epCtx);
       showToast?.('Refreshing stream connection...');
-      selectServer({ ...curSrv, videoUrl: '', _cooldownUntil: 0 }, serversRef.current, false);
+      selectServer({ ...curSrv, type: curTrack, videoUrl: '', _cooldownUntil: 0 }, serversRef.current, false);
       return true;
     }
     return false;

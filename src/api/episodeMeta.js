@@ -4,6 +4,7 @@
  * using AniZip (aggregating AniDB, TVDB, MAL, AniList) with AniList fallback.
  */
 import { getPersistedEpisodeMeta, savePersistedEpisodeMeta } from '../utils/cache.js';
+import { fetchStaticEpisodeMeta } from '../utils/staticCatalog.js';
 
 const CACHE_PREFIX = 'ep_meta_v3_';
 const memCache = new Map(); // anilistId -> Map<number|string, EpisodeMeta>
@@ -162,6 +163,32 @@ export async function fetchEpisodeMetadata(anilistId, malId = null, force = fals
     const rawObjToCache = {};
 
     try {
+      // Tier 0: Pre-built static CDN episode titles/thumbnails (instant, avoids external api.ani.zip)
+      if (!force && anilistId) {
+        const staticEps = await fetchStaticEpisodeMeta(anilistId, reqCtrl.signal).catch(() => null);
+        if (Array.isArray(staticEps) && staticEps.length > 0) {
+          for (const ep of staticEps) {
+            const epNum = Number(ep?.number);
+            if (!epNum || epNum <= 0) continue;
+            const entry = {
+              title: cleanTitle(ep.title) || `Episode ${epNum}`,
+              thumbnail: ep.thumbnail || null,
+              overview: null,
+              airdate: ep.airedAt || null,
+              runtime: null,
+            };
+            metaMap.set(epNum, entry);
+            metaMap.set(String(epNum), entry);
+            rawObjToCache[String(epNum)] = entry;
+          }
+          if (metaMap.size > 0) {
+            memCache.set(cacheKey, metaMap);
+            savePersistedEpisodeMeta(cacheKey, rawObjToCache);
+            return metaMap;
+          }
+        }
+      }
+
       // Tier 1: AniZip by anilist_id
       let episodesData = null;
       if (anilistId && !reqCtrl.signal.aborted) {

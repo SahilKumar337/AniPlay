@@ -46,7 +46,7 @@ import {
   FrostedModalSurface,
 } from '../components/MotionPrimitives.jsx';
 import { PremiumButton, PremiumPill } from '../components/PremiumUI.jsx';
-import { getThemePalette, hexToRgba, RADIUS, TYPE } from '../constants/theme.js';
+import { getThemePalette, hexToRgba, RADIUS, FONTS, TYPE } from '../constants/theme.js';
 import { haptic } from '../utils/haptics.js';
 import { ensureNotificationPermission } from '../api/permissions.js';
 import {
@@ -822,22 +822,31 @@ export default function AdminDashboardScreen() {
             ))}
           </View>
 
-          <TextInput
-            value={replyText}
-            onChangeText={setReplyText}
-            multiline
-            maxLength={1500}
-            placeholder="Write your reply (visible to the user in Help & Feedback)..."
-            placeholderTextColor={theme.textMuted}
+          <View
             style={[
-              styles.replyInput,
+              styles.replyInputWrap,
               {
-                color: theme.textPrimary,
                 backgroundColor: isDarkMode ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.05)',
                 borderColor: theme.border,
               },
             ]}
-          />
+          >
+            <TextInput
+              value={replyText}
+              onChangeText={setReplyText}
+              multiline
+              scrollEnabled
+              nestedScrollEnabled
+              maxLength={1500}
+              textAlign="left"
+              textAlignVertical="top"
+              selectionColor={accentColor}
+              underlineColorAndroid="transparent"
+              placeholder="Write your reply (visible to the user in Help & Feedback)..."
+              placeholderTextColor={theme.textMuted}
+              style={[styles.replyInput, { color: theme.textPrimary }]}
+            />
+          </View>
 
           <View style={styles.modalBtns}>
             <PremiumButton
@@ -978,14 +987,25 @@ const styles = StyleSheet.create({
   },
   modalCard: { padding: 18, gap: 12 },
   modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  replyInput: {
-    ...TYPE.bodyCompact,
-    minHeight: 104,
-    maxHeight: 180,
+  replyInputWrap: {
+    height: 124,
     borderRadius: 12,
     borderWidth: 1,
-    padding: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    overflow: 'hidden',
+  },
+  replyInput: {
+    flex: 1,
+    fontFamily: FONTS.sansRegular,
+    fontSize: 13.5,
+    letterSpacing: 0,
+    includeFontPadding: false,
+    padding: 0,
+    margin: 0,
+    textAlign: 'left',
     textAlignVertical: 'top',
+    backgroundColor: 'transparent',
   },
   modalBtns: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 4 },
 });

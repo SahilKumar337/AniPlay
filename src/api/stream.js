@@ -686,8 +686,8 @@ export function saveCachedServers(anime, episode, servers, isPartial = false) {
     }
   }
 
-  const hasS1Sub = merged.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1')) && (s.type || 'sub') === 'sub');
-  const hasS2Sub = merged.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2')) && (s.type || 'sub') === 'sub');
+  const hasS1Sub = merged.some(s => (s.family === 'anihd' || s.name === 'S1' || (s.name || '').includes('Server 1')) && (s.type || 'sub') === 'sub');
+  const hasS2Sub = merged.some(s => (s.family === 'waves' || s.name === 'S2' || (s.name || '').includes('Server 2')) && (s.type || 'sub') === 'sub');
   const effectivePartial = Boolean(isPartial || !(hasS1Sub && hasS2Sub));
   const resultData = {
     ok: true,
@@ -1059,11 +1059,14 @@ export async function resolveSingleServer(server, anime, episode, options = {}) 
   const srvOrigLow = (server.originalName || '').toLowerCase();
   const srvUrlLow = (server.videoUrl || '').toLowerCase();
   const isWaves = (sFamily === 'waves') ||
+    (sFamily === 'anihoshi') ||
     (server.provider === 'AniWaves') ||
     (server.provider === 'MegaVid') ||
+    (server.provider === 'AniHoshi MP4') ||
     (server.provider === 'Vidstreaming') ||
     srvNameLow.includes('megavid') ||
     srvOrigLow.includes('megavid') ||
+    srvUrlLow.includes('anihoshi.tv') ||
     srvUrlLow.includes('zokoanime') ||
     srvUrlLow.includes('dramahot') ||
     srvUrlLow.includes('drama1.cfd') ||
@@ -1822,8 +1825,8 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
     const cachedServers = getCachedServers(anime, episode);
     if (cachedServers?.servers?.length > 0) {
       const hasDub = cachedServers.servers.some(s => s.type === 'dub');
-      const hasS1 = cachedServers.servers.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1') || (s.name || '').toLowerCase().includes('megavid')) && s.type !== 'dub');
-      const hasS2 = cachedServers.servers.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2')) && s.type !== 'dub');
+      const hasS1 = cachedServers.servers.some(s => (s.family === 'anihd' || s.name === 'S1' || (s.name || '').includes('AniHD')) && s.type !== 'dub');
+      const hasS2 = cachedServers.servers.some(s => (s.family === 'waves' || s.name === 'S2' || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('zoko')) && s.type !== 'dub');
       let dubKnownUnavailable = false;
       try {
         dubKnownUnavailable = Boolean(anime?.id && getEpisodeDubAvailability(anime.id, episode) === false);
@@ -1900,15 +1903,19 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
               const isContam = isFamilyStreamContaminated(sFamily, s.videoUrl, s.referer) || isFamilyStreamContaminated(sFamily, s.embedUrl, s.referer);
               const sVideo = isContam ? '' : s.videoUrl;
               const sHls = isContam ? false : Boolean(s.isHLS !== undefined ? s.isHLS : (sVideo?.includes('.m3u8')));
-              const defaultRef = sFamily === 'waves'
-                ? ((s.videoUrl || '').toLowerCase().includes('dramahot') || (s.embedUrl || '').toLowerCase().includes('zokoanime') ? 'https://zokoanime.video/' : 'https://play.echovideo.ru/')
-                : 'https://megaplay.buzz/';
+              const defaultRef = sFamily === 'anihoshi'
+                ? 'https://megavid.buzz/'
+                : (sFamily === 'waves'
+                  ? ((s.videoUrl || '').toLowerCase().includes('dramahot') || (s.videoUrl || '').toLowerCase().includes('drama1.cfd') || (s.embedUrl || '').toLowerCase().includes('zokoanime') ? 'https://zokoanime.video/' : 'https://megavid.buzz/')
+                  : 'https://megaplay.buzz/');
 
               let sName = s.name;
-              if (sFamily === 'waves' || (s.name || '').toLowerCase().includes('waves') || (s.name || '').toLowerCase().includes('megavid')) {
-                sName = 'Server 1 (Fastest)';
+              if (sFamily === 'anihoshi' || (s.videoUrl || '').toLowerCase().includes('anihoshi.tv')) {
+                sName = 'S3';
               } else if (sFamily === 'anihd' || (s.name || '').toLowerCase().includes('anihd') || (s.name || '').toLowerCase().includes('megaplay')) {
-                sName = 'Server 2';
+                sName = 'S1';
+              } else if (sFamily === 'waves' || (s.name || '').toLowerCase().includes('waves') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('zoko')) {
+                sName = 'S2';
               }
 
               return {
@@ -1942,10 +1949,10 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
           }
 
           const sortedEdge = sortServers(mergedSeed);
-          const hasServer1 = sortedEdge.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves')) && s.type !== 'dub');
-          const hasServer1Dub = sortedEdge.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves')) && s.type === 'dub');
-          const hasServer2 = sortedEdge.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2') || (s.name || '').toLowerCase().includes('megaplay')) && s.type !== 'dub');
-          const hasServer2Dub = sortedEdge.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2') || (s.name || '').toLowerCase().includes('megaplay')) && s.type === 'dub');
+          const hasServer1 = sortedEdge.some(s => (s.family === 'anihd' || s.name === 'S1') && s.type !== 'dub');
+          const hasServer1Dub = sortedEdge.some(s => (s.family === 'anihd' || s.name === 'S1') && s.type === 'dub');
+          const hasServer2 = sortedEdge.some(s => (s.family === 'waves' || s.name === 'S2') && s.type !== 'dub');
+          const hasServer2Dub = sortedEdge.some(s => (s.family === 'waves' || s.name === 'S2') && s.type === 'dub');
           const hasDub = hasServer1Dub || hasServer2Dub;
           let dubKnownUnavailable = false;
           try {
@@ -1962,7 +1969,7 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
 
       const fastEdge = await Promise.race([
         edgeLookupTask,
-        new Promise((resolve) => setTimeout(() => resolve({ timedOutGate: true }), 450)),
+        new Promise((resolve) => setTimeout(() => resolve({ timedOutGate: true }), 2800)),
       ]);
 
       if (fastEdge && !fastEdge.timedOutGate && fastEdge.sortedEdge?.length > 0) {
@@ -2058,8 +2065,8 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
 
     // PRIMARY server names per scraper (ordered by preference)
     const NEKO_PRIMARY_SERVERS = ['Vidstream', 'HD-1', 'HD-2', 'Vidstream-2'];
-    const WAVES_PRIMARY_SERVERS = ['Server 1 (Fastest)', 'MegaVid', 'WavesHD', 'Waves', 'Server 1'];
-    const KOTO_PRIMARY_SERVERS = ['Server 2', 'AniHD', 'MegaPlay'];
+    const WAVES_PRIMARY_SERVERS = ['S2', 'S3', 'MegaVid', 'ZokoAnime', 'WavesHD', 'Waves', 'Server 2', 'Server 1 (Fastest)'];
+    const KOTO_PRIMARY_SERVERS = ['S1', 'AniHD', 'MegaPlay', 'Server 2'];
 
     // Backup server registry: cacheKey → Array of remaining servers not yet shown
     // These are only injected into the UI when a primary server fails
@@ -2180,16 +2187,18 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
           }
 
           const sFamily = s.family || getServerFamily(s);
-          const isAllowed = sFamily === 'waves' || sFamily === 'anihd' || (s.name || '').includes('Server 2') || (s.name || '').includes('Server 1') || (onlyNeko
-            ? (baseName.startsWith('Neko') || baseName.startsWith('Vidstream') || baseName.startsWith('HD-') || baseName.startsWith('HStream') || baseName.startsWith('HentaiCity') || baseName.startsWith('AniHD') || baseName.startsWith('MegaPlay') || baseName.startsWith('Waves') || ['WavesHD', 'AniHD', 'MegaPlay', 'AniVid', 'Server 2', 'Server 1 (Fastest)'].includes(baseName))
-            : (baseName.startsWith('Neko') || baseName.startsWith('Waves') || baseName.startsWith('HStream') || baseName.startsWith('HentaiCity') || baseName.startsWith('MegaPlay') || ['WavesHD', 'AniHD', 'AniVid', 'MegaPlay', 'Vidstream', 'Vidstream-2', 'HD-1', 'HD-2', 'HStream-HD', 'HentaiCity', 'Server 2', 'Server 1 (Fastest)'].includes(baseName)));
+          const isAllowed = sFamily === 'anihd' || sFamily === 'waves' || sFamily === 'anihoshi' || ['S1', 'S2', 'S3'].includes(s.name) || (s.name || '').includes('Server 2') || (s.name || '').includes('Server 1') || (onlyNeko
+            ? (baseName.startsWith('Neko') || baseName.startsWith('Vidstream') || baseName.startsWith('HD-') || baseName.startsWith('HStream') || baseName.startsWith('HentaiCity') || baseName.startsWith('AniHD') || baseName.startsWith('MegaPlay') || baseName.startsWith('Waves') || ['WavesHD', 'AniHD', 'MegaPlay', 'AniVid', 'S1', 'S2', 'S3', 'Server 2', 'Server 1 (Fastest)'].includes(baseName))
+            : (baseName.startsWith('Neko') || baseName.startsWith('Waves') || baseName.startsWith('HStream') || baseName.startsWith('HentaiCity') || baseName.startsWith('MegaPlay') || ['WavesHD', 'AniHD', 'AniVid', 'MegaPlay', 'Vidstream', 'Vidstream-2', 'HD-1', 'HD-2', 'HStream-HD', 'HentaiCity', 'S1', 'S2', 'S3', 'Server 2', 'Server 1 (Fastest)'].includes(baseName)));
           if (!isAllowed) return;
 
           let sFinalName = s.name;
-          if (sFamily === 'waves' || (s.name || '').toLowerCase().includes('waves') || (s.name || '').toLowerCase().includes('megavid')) {
-            sFinalName = 'Server 1 (Fastest)';
+          if (sFamily === 'anihoshi' || (s.videoUrl || '').toLowerCase().includes('anihoshi.tv')) {
+            sFinalName = 'S3';
           } else if (sFamily === 'anihd' || (s.name || '').toLowerCase().includes('anihd') || (s.name || '').toLowerCase().includes('megaplay')) {
-            sFinalName = 'Server 2';
+            sFinalName = 'S1';
+          } else if (sFamily === 'waves' || (s.name || '').toLowerCase().includes('waves') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('zoko')) {
+            sFinalName = 'S2';
           }
 
           // Prevent duplicate server items by normalized name + type
@@ -2515,29 +2524,29 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
         ...(Array.isArray(anime.synonyms) ? anime.synonyms : [])
       ].filter(Boolean);
 
-      const isEdgeS1 = (s) => (s.family === 'waves' || (s.name || '').includes('Server 1') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves')) && !s.isPlaceholder && (s.videoUrl || s.embedUrl);
-      const isEdgeS2 = (s) => (s.family === 'anihd' || (s.name || '').includes('Server 2') || (s.name || '').toLowerCase().includes('megaplay') || (s.name || '').toLowerCase().includes('anihd')) && !s.isPlaceholder && (s.videoUrl || s.embedUrl);
+      const isEdgeS1 = (s) => (s.family === 'anihd' || s.name === 'S1' || (s.name || '').toLowerCase().includes('megaplay') || (s.name || '').toLowerCase().includes('anihd')) && !s.isPlaceholder && (s.videoUrl || s.embedUrl);
+      const isEdgeS2 = (s) => (s.family === 'waves' || s.name === 'S2' || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves')) && !s.isPlaceholder && (s.videoUrl || s.embedUrl);
       let dubKnownUnavailable = false;
       try {
         dubKnownUnavailable = Boolean(anime?.id && getEpisodeDubAvailability(anime.id, episode) === false);
       } catch (_) { }
 
-      // Check if Server 2 (AniKoto) was already supplied by Cloud Edge across BOTH SUB and DUB
-      const hasInitialServer2Sub = combinedServers.some(s => isEdgeS2(s) && s.type !== 'dub');
-      const hasInitialServer2Dub = combinedServers.some(s => isEdgeS2(s) && s.type === 'dub');
-      const skipAniKoto = hasInitialServer2Sub && (hasInitialServer2Dub || dubKnownUnavailable);
+      // Check if S1 (AniKoto/AniHD) was already supplied by Cloud Edge across BOTH SUB and DUB
+      const hasInitialServer1Sub = combinedServers.some(s => isEdgeS1(s) && s.type !== 'dub');
+      const hasInitialServer1Dub = combinedServers.some(s => isEdgeS1(s) && s.type === 'dub');
+      const skipAniKoto = hasInitialServer1Sub && (hasInitialServer1Dub || dubKnownUnavailable);
 
-      // Only skip AniKoto if Cloud Edge already supplied both Server 2 SUB and Server 2 DUB!
+      // Only skip AniKoto if Cloud Edge already supplied both S1 SUB and S1 DUB!
       const anikotoPromise = skipAniKoto
         ? Promise.resolve(null)
         : tryScraper(scrapeAniKoto, 'AniKoto', KOTO_PRIMARY_SERVERS, kotoTargetTitle, kotoTitlesList);
 
-      // Check if Server 1 (MegaVid / Zoko) was already supplied by Cloud Edge across BOTH SUB and DUB
-      const hasInitialServer1Sub = combinedServers.some(s => isEdgeS1(s) && s.type !== 'dub');
-      const hasInitialServer1Dub = combinedServers.some(s => isEdgeS1(s) && s.type === 'dub');
-      const skipMegaVid = hasInitialServer1Sub && (hasInitialServer1Dub || dubKnownUnavailable);
+      // Check if S2 (Zoko/MegaVid) was already supplied by Cloud Edge across BOTH SUB and DUB
+      const hasInitialServer2Sub = combinedServers.some(s => isEdgeS2(s) && s.type !== 'dub');
+      const hasInitialServer2Dub = combinedServers.some(s => isEdgeS2(s) && s.type === 'dub');
+      const skipMegaVid = hasInitialServer2Sub && (hasInitialServer2Dub || dubKnownUnavailable);
 
-      // Only skip MegaVid if Cloud Edge already supplied both Server 1 SUB and Server 1 DUB!
+      // Only skip MegaVid if Cloud Edge already supplied both S2 SUB and S2 DUB!
       const wavesPromise = skipMegaVid
         ? Promise.resolve(null)
         : tryScraper(scrapeMegaVid, 'MegaVid', WAVES_PRIMARY_SERVERS);
@@ -2568,9 +2577,8 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
         let timer = null;
         const onScraperDone = () => {
           if (combinedServers.length > 0) {
-            const hasMegaVid = combinedServers.some(s => (s.family === 'waves' || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves')) && s.type !== 'dub');
-            const hasServer1 = hasMegaVid || hasInitialServer1Sub || combinedServers.some(s => (s.name || '').includes('Server 1') && s.type !== 'dub');
-            const hasServer2 = hasInitialServer2Sub || combinedServers.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2')) && s.type !== 'dub');
+            const hasServer1 = hasInitialServer1Sub || combinedServers.some(s => isEdgeS1(s) && s.type !== 'dub');
+            const hasServer2 = hasInitialServer2Sub || combinedServers.some(s => isEdgeS2(s) && s.type !== 'dub');
             const hasBothServers = hasServer1 && hasServer2;
             const subCount = combinedServers.filter(s => s.type !== 'dub').length;
             const hasDub = combinedServers.some(s => s.type === 'dub');
@@ -2802,36 +2810,37 @@ export async function resolvePlaceholderServer(anime, episode, serverName, serve
   if (!srv) {
     const nameLow = (serverName || '').toLowerCase();
 
-    // ⚡ Direct Fast Path for Server 1 / MegaVid / Waves: directly query scrapeMegaVid instead of running the whole multi-scraper race
-    if (nameLow.includes('waves') || nameLow.includes('server 1') || nameLow.includes('megavid')) {
-      console.log(`[StreamEngine] resolvePlaceholderServer: directly resolving Server 1 via scrapeMegaVid (${serverType})...`);
+    // ⚡ Direct Fast Path for S2 (Zoko/MegaVid HLS) or S3 (AniHoshi MP4)
+    if (nameLow === 's2' || nameLow === 's3' || nameLow.includes('waves') || nameLow.includes('server 2') || nameLow.includes('megavid') || nameLow.includes('anihoshi')) {
+      console.log(`[StreamEngine] resolvePlaceholderServer: directly resolving ${serverName} via scrapeMegaVid (${serverType})...`);
       try {
         const megaData = await scrapeMegaVid(anime, episode);
+        const wantMp4 = nameLow === 's3' || nameLow.includes('anihoshi');
         const megaSrv = megaData?.servers?.find(s =>
-          ((s.name || '').toLowerCase().includes('server 1') || (s.name || '').toLowerCase().includes('megavid') || (s.name || '').toLowerCase().includes('waves') || s.family === 'waves') &&
-          s.type === serverType
+          (wantMp4 ? s.family === 'anihoshi' : s.family === 'waves') && s.type === serverType
         ) || megaData?.servers?.find(s => s.type === serverType) || megaData?.servers?.[0];
         if (megaSrv) {
           const resolved = await resolveSingleServer(megaSrv, anime, episode);
-          return { ...resolved, name: 'Server 1 (Fastest)', displayName: 'Server 1 (Fastest)', type: serverType, isPlaceholder: false };
+          const lbl = resolved?.family === 'anihoshi' ? 'S3' : 'S2';
+          return { ...resolved, name: lbl, displayName: lbl, type: serverType, isPlaceholder: false };
         }
       } catch (wErr) {
         console.warn(`[StreamEngine] Direct scrapeMegaVid failed:`, wErr.message);
       }
     }
 
-    // ⚡ Direct Fast Path for Server 2 / AniHD (especially for DUB): directly query scrapeAniKoto
-    if (nameLow.includes('anihd') || nameLow.includes('server 2') || nameLow.includes('megaplay')) {
-      console.log(`[StreamEngine] resolvePlaceholderServer: directly resolving Server 2 (AniHD) via scrapeAniKoto (${serverType})...`);
+    // ⚡ Direct Fast Path for S1 / AniHD: directly query scrapeAniKoto
+    if (nameLow === 's1' || nameLow.includes('anihd') || nameLow.includes('server 1') || nameLow.includes('megaplay')) {
+      console.log(`[StreamEngine] resolvePlaceholderServer: directly resolving S1 (AniHD) via scrapeAniKoto (${serverType})...`);
       try {
         const kotoData = await scrapeAniKoto(anime, episode);
         const kotoSrv = kotoData?.servers?.find(s =>
-          ((s.name || '').toLowerCase().includes('server 2') || (s.name || '').toLowerCase().includes('anihd') || (s.name || '').toLowerCase().includes('megaplay') || s.family === 'anihd') &&
+          ((s.name || '').toLowerCase() === 's1' || (s.name || '').toLowerCase().includes('anihd') || (s.name || '').toLowerCase().includes('megaplay') || s.family === 'anihd') &&
           s.type === serverType
         );
         if (kotoSrv) {
           const resolved = await resolveSingleServer(kotoSrv, anime, episode);
-          return { ...resolved, name: 'Server 2', displayName: 'Server 2', type: serverType, isPlaceholder: false };
+          return { ...resolved, name: 'S1', displayName: 'S1', type: serverType, isPlaceholder: false };
         }
       } catch (kErr) {
         console.warn(`[StreamEngine] Direct scrapeAniKoto failed:`, kErr.message);
@@ -2842,7 +2851,10 @@ export async function resolvePlaceholderServer(anime, episode, serverName, serve
     console.log(`[StreamEngine] resolvePlaceholderServer: server "${serverName}" not in cache, fetching...`);
     const freshData = await getAniNekoServers(anime, episode, null, false);
     const freshSrv = freshData?.servers?.find(s =>
-      ((s.name || '').toLowerCase() === nameLow || (nameLow.includes('server 2') && s.family === 'waves') || (nameLow.includes('server 1') && s.family === 'anihd')) &&
+      ((s.name || '').toLowerCase() === nameLow ||
+        ((nameLow === 's1' || nameLow.includes('server 1')) && s.family === 'anihd') ||
+        ((nameLow === 's2' || nameLow.includes('server 2')) && s.family === 'waves') ||
+        ((nameLow === 's3' || nameLow.includes('server 3')) && s.family === 'anihoshi')) &&
       s.type === serverType && !s.isPlaceholder && (s.embedUrl || s.videoUrl)
     );
     if (!freshSrv) throw new Error(`Server "${serverName}" not found after re-fetch`);
@@ -2988,6 +3000,83 @@ async function fetchFirstSegmentBuffer(segUrl, referer) {
   } catch (_) { }
 }
 
+const prewarmedEpisodeKeys = new Map();
+const PREWARM_DEDUP_TTL_MS = 90_000;
+
+export function prewarmEpisodeForPlayback(anime, episode) {
+  if (!anime?.id || !episode || Number(episode) <= 0) return;
+  if (getNetworkProfile().isSlow) return;
+  if (String(anime.status || '').toUpperCase() === 'NOT_YET_RELEASED') return;
+  if (Array.isArray(anime.genres) && anime.genres.some(g => typeof g === 'string' && /hentai/i.test(g))) return;
+
+  const key = `${anime.id}_${episode}`;
+  const prevAt = prewarmedEpisodeKeys.get(key) || 0;
+  if (Date.now() - prevAt < PREWARM_DEDUP_TTL_MS) return;
+  prewarmedEpisodeKeys.set(key, Date.now());
+  if (prewarmedEpisodeKeys.size > 32) {
+    const oldest = prewarmedEpisodeKeys.keys().next().value;
+    if (oldest) prewarmedEpisodeKeys.delete(oldest);
+  }
+
+  const cached = getCachedServers(anime, episode);
+  if (cached?.servers?.length > 0) {
+    const firstDirect = cached.servers.find(s => (s.type || 'sub') === 'sub' && s.isHLS !== false && isDirectStreamUrl(s.videoUrl))
+      || cached.servers.find(s => s.isHLS !== false && isDirectStreamUrl(s.videoUrl));
+    if (firstDirect?.videoUrl) {
+      prefetchM3U8AndFirstSegment(firstDirect.videoUrl, firstDirect.referer || '');
+      return;
+    }
+  }
+
+  const primaryTitle = anime.title?.english || anime.title?.romaji || anime.name || '';
+  const allTitles = [anime.title?.english, anime.title?.romaji, anime.title?.native, anime.name, ...(Array.isArray(anime.synonyms) ? anime.synonyms : [])].filter(t => t && typeof t === 'string');
+  const meta = {
+    idMal: anime.idMal || null,
+    format: anime.format || null,
+    year: anime.startDate?.year || anime.year || null,
+    episodes: anime.episodes || null,
+    romaji: anime.title?.romaji || '',
+    english: anime.title?.english || '',
+    titles: allTitles,
+  };
+
+  getCloudStream(anime.id, episode, primaryTitle, null, { allTitles, targetMeta: meta })
+    .then((cloudData) => {
+      if (!cloudData?.servers?.length) return;
+      const mapped = cloudData.servers
+        .filter(s => s && s.videoUrl && isDirectStreamUrl(s.videoUrl))
+        .map(s => {
+          const fam = s.family || getServerFamily(s);
+          const lbl = fam === 'anihoshi' ? 'S3' : (fam === 'waves' ? 'S2' : (fam === 'anihd' ? 'S1' : s.name));
+          const defRef = fam === 'anihoshi'
+            ? 'https://megavid.buzz/'
+            : (fam === 'waves' ? 'https://zokoanime.video/' : 'https://megaplay.buzz/');
+          return {
+            ...s,
+            name: lbl,
+            displayName: lbl,
+            family: fam,
+            referer: s.referer || defRef,
+            isHLS: s.isHLS !== false && fam !== 'anihoshi',
+          };
+        });
+      if (!mapped.length) return;
+      const sorted = sortServers(mapped);
+      saveCachedServers(anime, episode, sorted, sorted.length < 2);
+      const prefTrack = (() => {
+        try {
+          return (typeof localStorage !== 'undefined' && localStorage.getItem('anilab_preferred_track')) || 'sub';
+        } catch { return 'sub'; }
+      })();
+      const s1 = sorted.find(s => (s.type || 'sub') === prefTrack && s.isHLS !== false && isDirectStreamUrl(s.videoUrl))
+        || sorted.find(s => s.isHLS !== false && isDirectStreamUrl(s.videoUrl));
+      if (s1?.videoUrl) {
+        prefetchM3U8AndFirstSegment(s1.videoUrl, s1.referer || '');
+      }
+    })
+    .catch(() => { });
+}
+
 export function prefetchM3U8(videoUrl, referer) {
   return prefetchM3U8AndFirstSegment(videoUrl, referer);
 }
@@ -3047,18 +3136,20 @@ export function getServerSortPriority(name, type, isHLS, family) {
     base = low.includes('hstream') ? 0.5 : 0.6; // Dedicated adult CDNs — top priority
   } else if (fam === 'hindi_megavid' || fam === 'hindi_megaplay') {
     base = 1.3; // MegaVid Hindi (AnimeSalt primary mirror — 1080p clean HLS)
-  } else if (fam === 'waves' || n.startsWith('Waves') || n.startsWith('MegaVid') || low.includes('waves') || low.includes('megavid') || low.includes('zoko') || low.includes('server 1')) {
-    base = 1.0; // Server 1 (MegaVid / Zoko direct multi-variant HLS — PRIMARY DEFAULT SERVER)
+  } else if (fam === 'anihoshi' || low === 's3' || low.includes('anihoshi')) {
+    base = 3.0; // S3: Light Direct MP4 (cdn.anihoshi.tv — separate from HLS S1/S2)
+  } else if (fam === 'waves' || n.startsWith('Waves') || n.startsWith('MegaVid') || low.includes('waves') || low.includes('megavid') || low.includes('zoko') || low === 's2' || low.includes('server 2')) {
+    base = 2.0; // S2: Zoko / MegaVid adaptive HLS (hls1.drama1.cfd primary)
   } else if (n.startsWith('AniHD-B') || low.includes('anihd-b') || low === 'hd-2' || low.startsWith('hd-2') || low.includes('neko-hd-2')) {
-    base = 2.20; // ?s=bcdn (veloxcdn — distinct CDN from nekotube)
+    base = 1.20; // ?s=bcdn (veloxcdn — best S1 backup CDN)
   } else if (n.startsWith('AniVid') || low.includes('anivid')) {
-    base = 2.05; // vidtube.site -> crystaldrift/mistyhorizon (distinct muxed CDN, sepAudio=false)
+    base = 1.35; // vidtube.site -> crystaldrift/mistyhorizon (last-resort S1 backup)
   } else if (n.startsWith('MegaPlay') || low.includes('megaplay')) {
-    base = 2.25; // MegaPlay (Server 2 mirror)
+    base = 1.25; // MegaPlay (S1 mirror)
   } else if (n.startsWith('AniHD-1') || low.includes('anihd-1')) {
-    base = 2.35; // Vidstream-1 (alias sharing nekotube.cc with AniHD — keep behind AniVid/AniHD-B)
-  } else if (fam === 'anihd' || n.startsWith('AniHD') || low.includes('anihd') || low.includes('server 2')) {
-    base = 2.0; // Server 2 primary (Vidstream-2 -> nekotube.cc ~50ms TTFB)
+    base = 1.40; // Vidstream-1 (alias sharing nekotube.cc with S1)
+  } else if (fam === 'anihd' || n.startsWith('AniHD') || low.includes('anihd') || low === 's1' || low.includes('server 1')) {
+    base = 1.0; // S1: Fastest adaptive HLS (Vidstream-2 -> nekotube.cc ~27-79ms TTFB)
   } else if (low.includes('vidstream-2') || low.includes('vidstream') || low.includes('neko-vidstream') || low.includes('vidstreaming')) {
     base = 1.4; // Vidstream / Vidstream-2 (1080p clean video)
   } else if (fam === 'hindi_vidmoly' || low.includes('vidmoly')) {

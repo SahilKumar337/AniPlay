@@ -30,7 +30,7 @@ import {
   getTitle,
   getCover,
 } from '../api/anilist.js';
-import { getCachedData, hasRealCachedData, getCacheAgeLabel } from '../utils/cache.js';
+import { getCachedData, setCachedData, hasRealCachedData, getCacheAgeLabel } from '../utils/cache.js';
 import {
   getSessionValue,
   hasSessionFetched,
@@ -39,7 +39,7 @@ import {
 import { rankAnimeByKnn } from '../utils/knn.js';
 import { isAnimeUnreleased, stampAnimeDubFlags, getVerifiedDisplayEpisodeCount } from '../utils/animeStreamUtils.js';
 import { prefetchAnimeCovers } from '../utils/imagePrefetch.js';
-import { fetchStaticHome } from '../utils/staticCatalog.js';
+import { fetchStaticHome, getCachedStaticHomeSync } from '../utils/staticCatalog.js';
 import { useThemeApp, useRecentlyViewedApp, useAnimeProgress } from '../context/AppContext.jsx';
 import { useResponsiveLayout } from '../utils/responsive.js';
 import Header from '../components/Header.jsx';
@@ -267,18 +267,19 @@ function HomeScreen() {
   const [feed, setFeed] = useState(() => {
     const ramFeed = getSessionValue('home_feed_session');
     if (ramFeed) return ramFeed;
+    const staticSync = getCachedStaticHomeSync();
     const initial = {
-      trending: stampAnimeDubFlags(getCachedData('trending', { allowOfflineFallback: false }) || []),
-      airing: stampAnimeDubFlags(getCachedData('airing', { allowOfflineFallback: false }) || []),
-      newReleases: stampAnimeDubFlags(getCachedData('newReleases', { allowOfflineFallback: false }) || []),
-      seasonal: stampAnimeDubFlags(getCachedData('popularSeason', { allowOfflineFallback: false }) || []),
-      popular: stampAnimeDubFlags(getCachedData('mostPopular', { allowOfflineFallback: false }) || getCachedData('topRated', { allowOfflineFallback: false }) || []),
-      movies: stampAnimeDubFlags(getCachedData('movies', { allowOfflineFallback: false }) || []),
-      topRated: stampAnimeDubFlags(getCachedData('topRated', { allowOfflineFallback: false }) || []),
+      trending: stampAnimeDubFlags(getCachedData('trending', { allowOfflineFallback: false }) || staticSync?.trending || []),
+      airing: stampAnimeDubFlags(getCachedData('airing', { allowOfflineFallback: false }) || staticSync?.airing || []),
+      newReleases: stampAnimeDubFlags(getCachedData('newReleases', { allowOfflineFallback: false }) || staticSync?.newReleases || []),
+      seasonal: stampAnimeDubFlags(getCachedData('popularSeason', { allowOfflineFallback: false }) || staticSync?.seasonal || []),
+      popular: stampAnimeDubFlags(getCachedData('mostPopular', { allowOfflineFallback: false }) || staticSync?.popular || getCachedData('topRated', { allowOfflineFallback: false }) || []),
+      movies: stampAnimeDubFlags(getCachedData('movies', { allowOfflineFallback: false }) || staticSync?.movies || []),
+      topRated: stampAnimeDubFlags(getCachedData('topRated', { allowOfflineFallback: false }) || staticSync?.topRated || []),
       airingWeek: stampAnimeDubFlags(getCachedData('homeAiringWeek', { allowOfflineFallback: false }) || []),
     };
-    const wave1Cached = hasRealCachedData('trending') && hasRealCachedData('airing');
-    const wave2Cached = hasRealCachedData('popularSeason') && hasRealCachedData('mostPopular');
+    const wave1Cached = (hasRealCachedData('trending') && hasRealCachedData('airing')) || Boolean(staticSync?.trending?.length);
+    const wave2Cached = (hasRealCachedData('popularSeason') && hasRealCachedData('mostPopular')) || Boolean(staticSync?.popular?.length);
     if (wave1Cached && wave2Cached) {
       setSessionValue('home_feed_session', initial, true);
     }
@@ -286,8 +287,9 @@ function HomeScreen() {
   });
   const [sessionFetching, setSessionFetching] = useState(() => {
     if (hasSessionFetched('home_feed_session')) return false;
-    const wave1Ready = hasRealCachedData('trending') && hasRealCachedData('airing');
-    const wave2Ready = hasRealCachedData('popularSeason') && hasRealCachedData('mostPopular');
+    const staticSync = getCachedStaticHomeSync();
+    const wave1Ready = (hasRealCachedData('trending') && hasRealCachedData('airing')) || Boolean(staticSync?.trending?.length);
+    const wave2Ready = (hasRealCachedData('popularSeason') && hasRealCachedData('mostPopular')) || Boolean(staticSync?.popular?.length);
     return !(wave1Ready && wave2Ready);
   });
   const [refreshing, setRefreshing] = useState(false);
@@ -363,18 +365,38 @@ function HomeScreen() {
       }
 
       let staticHomeApplied = false;
+      let staticWave2Applied = false;
       if (!wave1Ready) {
         const staticHome = await fetchStaticHome(ctrl.signal).catch(() => null);
         if (ctrl.signal.aborted) return false;
         if (staticHome && Array.isArray(staticHome.trending) && staticHome.trending.length > 0) {
-          applyFeedPatch({
+          const patch = {
             trending: staticHome.trending,
             airing: staticHome.airing,
+            ...(Array.isArray(staticHome.newReleases) && staticHome.newReleases.length ? { newReleases: staticHome.newReleases } : {}),
+            ...(Array.isArray(staticHome.seasonal) && staticHome.seasonal.length ? { seasonal: staticHome.seasonal } : {}),
             popular: staticHome.popular,
             topRated: staticHome.topRated,
             movies: staticHome.movies,
-          });
+          };
+          // Persist CDN shelves straight into the Home disk cache for 0ms next-launch paint
+          if (staticHome.trending?.length) setCachedData('trending', staticHome.trending);
+          if (staticHome.airing?.length) setCachedData('airing', staticHome.airing);
+          if (staticHome.newReleases?.length) setCachedData('newReleases', staticHome.newReleases);
+          if (staticHome.seasonal?.length) setCachedData('popularSeason', staticHome.seasonal);
+          if (staticHome.popular?.length) setCachedData('mostPopular', staticHome.popular);
+          if (staticHome.topRated?.length) setCachedData('topRated', staticHome.topRated);
+          if (staticHome.movies?.length) setCachedData('movies', staticHome.movies);
           staticHomeApplied = true;
+          staticWave2Applied = Boolean(
+            (staticHome.seasonal?.length || staticHome.popular?.length) &&
+            (staticHome.topRated?.length || staticHome.movies?.length)
+          );
+          applyFeedPatch(patch, false, staticWave2Applied);
+          if (staticWave2Applied && mountedRef.current) {
+            setCacheAgeLabel(getCacheAgeLabel(['trending', 'popularSeason']) || 'Just now');
+            return true;
+          }
         }
       }
 

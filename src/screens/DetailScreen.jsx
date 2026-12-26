@@ -58,6 +58,7 @@ import {
   getVerifiedEpisodeCount,
 } from '../utils/slugMapClient.js';
 import { downloadManager } from '../utils/DownloadManager.js';
+import { prewarmEpisodeForPlayback } from '../api/stream.js';
 import { shareAnimeEntry } from '../utils/shareAniPlay.js';
 import { useTransitionSettled } from '../utils/transitionGate.js';
 import { useAnimeDetail } from '../hooks/useAnimeDetail.js';
@@ -178,7 +179,7 @@ function formatAiringLabel(nextEp) {
 export default function DetailScreen() {
   const navigation = useNavigation();
   const route = useRoute();
-  const contentReady = useTransitionSettled(navigation, 200);
+  const contentReady = useTransitionSettled(navigation, 280);
   const { id, anime: routeAnime } = route.params || {};
   const {
     width,
@@ -193,7 +194,7 @@ export default function DetailScreen() {
     isNarrow,
   } = useResponsiveLayout();
 
-  const { anime, loading, refreshing, error, cacheAgeLabel, refresh, cancelPending } = useAnimeDetail(id, routeAnime);
+  const { anime, loading, refreshing, error, cacheAgeLabel, refresh, cancelPending } = useAnimeDetail(id, routeAnime, { deferFetch: false });
   const epMetaAbortRef = useRef(null);
   const { isDarkMode, accentColor, showToast } = useThemeApp();
   const {
@@ -672,6 +673,16 @@ export default function DetailScreen() {
 
   const hasDub = useMemo(() => Boolean(anime?.id && checkAnimeDubFromCache(anime, 1) === true), [anime]);
 
+  const prewarmedDetailKeyRef = useRef('');
+  useEffect(() => {
+    if (!contentReady || !anime?.id || !resumeEp || resumeEp <= 0) return;
+    if (isAnimeUnreleased(anime) || isUnavailableStream || isAwaitingInitialAvailScan) return;
+    const key = `${anime.id}_${resumeEp}`;
+    if (prewarmedDetailKeyRef.current === key) return;
+    prewarmedDetailKeyRef.current = key;
+    prewarmEpisodeForPlayback(anime, resumeEp);
+  }, [contentReady, anime, resumeEp, isUnavailableStream, isAwaitingInitialAvailScan]);
+
   const playEpisode = useCallback((epNum) => {
     if (!anime) return;
     haptic.medium();
@@ -687,6 +698,7 @@ export default function DetailScreen() {
       });
       return;
     }
+    prewarmEpisodeForPlayback(anime, epNum);
     navigation.navigate('Player', { anime, episode: epNum });
   }, [anime, navigation]);
 

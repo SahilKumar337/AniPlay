@@ -30,11 +30,14 @@ class AniPlayDownloadService : Service() {
 
     val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Downloading episode"
     val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1) ?: 1
-    val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
+    val progress = (intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0).coerceIn(0, 100)
+    val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT)?.trim().orEmpty()
     val contentText = if (activeCount > 1) {
-      "$activeCount active downloads · $progress%"
+      if (statusText.isNotEmpty()) "$activeCount active · $progress% · $statusText"
+      else "$activeCount active downloads · $progress%"
     } else {
-      "$progress% complete"
+      if (statusText.isNotEmpty()) "$progress% · $statusText"
+      else "$progress% complete"
     }
 
     val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
@@ -82,6 +85,7 @@ class AniPlayDownloadService : Service() {
     const val EXTRA_TITLE = "extra_title"
     const val EXTRA_ACTIVE_COUNT = "extra_active_count"
     const val EXTRA_PROGRESS = "extra_progress"
+    const val EXTRA_STATUS_TEXT = "extra_status_text"
     const val ACTION_STOP = "com.aniplay.aniplay.STOP_DOWNLOAD_SERVICE"
 
     fun ensureChannel(context: Context) {
@@ -101,13 +105,14 @@ class AniPlayDownloadService : Service() {
       }
     }
 
-    fun update(context: Context, title: String, activeCount: Int, progress: Int) {
+    fun update(context: Context, title: String, activeCount: Int, progress: Int, statusText: String? = null) {
       try {
         ensureChannel(context)
         val i = Intent(context, AniPlayDownloadService::class.java).apply {
           putExtra(EXTRA_TITLE, title)
           putExtra(EXTRA_ACTIVE_COUNT, activeCount)
           putExtra(EXTRA_PROGRESS, progress)
+          if (!statusText.isNullOrBlank()) putExtra(EXTRA_STATUS_TEXT, statusText)
         }
         ContextCompat.startForegroundService(context, i)
       } catch (_: Throwable) {}

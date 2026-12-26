@@ -107,8 +107,8 @@ android {
         applicationId 'com.aniplay.aniplay'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 510
-        versionName "5.1.0"
+        versionCode 522
+        versionName "5.2.0"
 
         externalNativeBuild {
             cmake {
@@ -225,9 +225,10 @@ dependencies {
     implementation("com.google.android.material:material:1.13.0")
     implementation("androidx.core:core-splashscreen:1.2.0")
 
-    // Reuse Media3 extractor already packaged via expo-video for deterministic TS/ADTS audio demuxing
+    // Reuse Media3 extractor & muxer (96KB, zero native libs) for single-pass fast TS->MP4 remuxing
     implementation("androidx.media3:media3-common:1.9.1")
     implementation("androidx.media3:media3-extractor:1.9.1")
+    implementation("androidx.media3:media3-muxer:1.9.1")
 
     def isGifEnabled = (findProperty('expo.gif.enabled') ?: "") == "true";
     def isWebpEnabled = (findProperty('expo.webp.enabled') ?: "") == "true";

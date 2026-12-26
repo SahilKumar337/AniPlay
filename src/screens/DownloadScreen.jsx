@@ -294,7 +294,7 @@ export default function DownloadScreen() {
                   </View>
                 ) : null}
                 {sizeStr ? (
-                  <Text style={[styles.sizeMeta, { color: theme.textMuted }]}>· {sizeStr}</Text>
+                  <Text style={[styles.sizeMeta, { color: theme.textMuted }]}>{sizeStr}</Text>
                 ) : null}
               </View>
 
@@ -303,8 +303,8 @@ export default function DownloadScreen() {
                   <View style={[styles.progressTrack, { backgroundColor: theme.progressTrack }]}>
                     <View style={[styles.progressFill, { width: `${item.progress || 0}%`, backgroundColor: accentColor }]} />
                   </View>
-                  <Text style={[TYPE.numeric, { color: theme.textMuted, fontSize: 10.5 }]}>
-                    {item.progress || 0}%
+                  <Text numberOfLines={1} style={[TYPE.numeric, { color: theme.textMuted, fontSize: 10.5, flexShrink: 0 }]}>
+                    {item.statusText ? `${item.statusText} · ` : ''}{item.progress || 0}%
                   </Text>
                 </View>
               ) : isCompleted ? (

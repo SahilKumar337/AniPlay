@@ -1,6 +1,7 @@
 package com.aniplay.aniplay
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.Process
 
@@ -47,6 +48,7 @@ class MainApplication : Application(), ReactApplication {
     }
     val cache = Cache(File(applicationContext.cacheDir, "http_cache"), 32L * 1024L * 1024L)
     OkHttpClient.Builder()
+      .dns(AniPlayResilientDns)
       .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
       .dispatcher(dispatcher)
       .cache(cache)
@@ -81,10 +83,32 @@ class MainApplication : Application(), ReactApplication {
     }
     loadReactNative(this)
     ApplicationLifecycleDispatcher.onApplicationCreate(this)
+    Thread({
+      try {
+        expo.modules.video.ExpoVideoHlsPrefetcher.initCronet(applicationContext)
+      } catch (_: Throwable) {}
+      try {
+        AniPlaySyncOutbox.scheduleIfPending(applicationContext)
+      } catch (_: Throwable) {}
+    }, "aniplay-phase2-init").apply { isDaemon = true }.start()
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
     ApplicationLifecycleDispatcher.onConfigurationChanged(this, newConfig)
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    try {
+      if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+        expo.modules.video.ExpoVideoHlsPrefetcher.trimMemory(
+          aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        )
+      }
+      if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+        sharedOkHttpClient.connectionPool.evictAll()
+      }
+    } catch (_: Throwable) {}
   }
 }

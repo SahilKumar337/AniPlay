@@ -32,14 +32,29 @@ const MAX_ANIME = Math.max(1, Math.min(500, Number(parseArg('limit', process.env
 const OUT_DIR = path.resolve(parseArg('out', 'dist-catalog'), 'v1');
 const ARCHIVE_DIR = path.join(OUT_DIR, 'archive');
 const AIRING_DIR = path.join(OUT_DIR, 'airing');
+const AIRING_DETAIL_DIR = path.join(OUT_DIR, 'airing-detail');
 const CONCURRENCY = Math.max(1, Math.min(4, Number(parseArg('concurrency', '2')) || 2));
 const RANGE_SIZE = 50;
 const BUCKET_COUNT = 1000;
 
+function getCurrentSeason() {
+  const now = new Date();
+  const m = now.getUTCMonth() + 1;
+  const year = now.getUTCFullYear();
+  const season = m <= 3 ? 'WINTER' : m <= 6 ? 'SPRING' : m <= 9 ? 'SUMMER' : 'FALL';
+  return { season, year };
+}
+
 const HOME_QUERY = `
-query {
+query($season:MediaSeason, $seasonYear:Int, $relFrom:Int, $relTo:Int) {
   trending: Page(page:1, perPage:25) { media(type:ANIME, sort:TRENDING_DESC, isAdult:false) { ...card } }
   airing: Page(page:1, perPage:40) { media(type:ANIME, status:RELEASING, sort:POPULARITY_DESC, isAdult:false) { ...card } }
+  newReleases: Page(page:1, perPage:20) {
+    airingSchedules(airingAt_greater:$relFrom, airingAt_lesser:$relTo, sort:TIME_DESC) {
+      airingAt episode media { ...card }
+    }
+  }
+  seasonal: Page(page:1, perPage:20) { media(season:$season, seasonYear:$seasonYear, sort:POPULARITY_DESC, type:ANIME, isAdult:false) { ...card } }
   popular: Page(page:1, perPage:25) { media(type:ANIME, sort:POPULARITY_DESC, isAdult:false) { ...card } }
   topRated: Page(page:1, perPage:25) { media(type:ANIME, sort:SCORE_DESC, isAdult:false) { ...card } }
   movies: Page(page:1, perPage:20) { media(type:ANIME, format:MOVIE, sort:POPULARITY_DESC, isAdult:false) { ...card } }
@@ -280,16 +295,35 @@ async function main() {
   const startedAt = Date.now();
   await fs.mkdir(ARCHIVE_DIR, { recursive: true });
   await fs.mkdir(AIRING_DIR, { recursive: true });
+  await fs.mkdir(AIRING_DETAIL_DIR, { recursive: true });
 
-  const homeData = await queryAniList(HOME_QUERY);
+  const { season, year } = getCurrentSeason();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const homeData = await queryAniList(HOME_QUERY, {
+    season,
+    seasonYear: year,
+    relFrom: nowSec - 7 * 86400,
+    relTo: nowSec,
+  });
   if (!homeData) {
     throw new Error('Failed to fetch home shelves from AniList GraphQL');
   }
 
   const pick = (k) => (Array.isArray(homeData[k]?.media) ? homeData[k].media : []);
+  const rawSched = Array.isArray(homeData.newReleases?.airingSchedules) ? homeData.newReleases.airingSchedules : [];
+  const seenNew = new Set();
+  const newReleases = [];
+  for (const s of rawSched) {
+    const m = s?.media;
+    if (!m?.id || m.isAdult || m.status === 'NOT_YET_RELEASED' || seenNew.has(m.id)) continue;
+    seenNew.add(m.id);
+    newReleases.push({ ...m, _latestEp: s.episode, _airedAt: s.airingAt });
+  }
   const home = {
     trending: pick('trending'),
     airing: pick('airing'),
+    newReleases,
+    seasonal: pick('seasonal'),
     popular: pick('popular'),
     topRated: pick('topRated'),
     movies: pick('movies'),
@@ -297,7 +331,7 @@ async function main() {
   };
 
   const byId = new Map();
-  for (const list of [home.airing, home.trending, home.popular, home.topRated, home.movies]) {
+  for (const list of [home.airing, home.trending, home.newReleases, home.seasonal, home.popular, home.topRated, home.movies]) {
     for (const item of list) {
       if (item?.id && !byId.has(item.id)) byId.set(item.id, item);
     }
@@ -358,19 +392,20 @@ async function main() {
   );
 
   // Enrich home shelves with verified episode counts
-  for (const shelf of ['trending', 'airing', 'popular', 'topRated', 'movies']) {
+  for (const shelf of ['trending', 'airing', 'newReleases', 'seasonal', 'popular', 'topRated', 'movies']) {
     home[shelf] = home[shelf].map((c) => (countMap.has(c.id) ? { ...c, verifiedEpisodes: countMap.get(c.id) } : c));
   }
 
   // Split bulky per-episode title/thumbnail arrays out of v1/airing.json into v1/airing/{id}.json
-  // so v1/airing.json stays ultra-compact (~100 KB raw / ~20 KB gzip instead of 2.16 MB!).
+  // AND write compact per-anime v1/airing-detail/{id}.json (~5 KB raw / ~1.5 KB gzip) so opening
+  // any airing anime NEVER downloads the full 622 KB airing.json bundle!
   const compactAiringItems = {};
   await Promise.all(
     Object.entries(airingItems).map(async ([idKey, bundle]) => {
       if (bundle?.episodes?.data?.length) {
         await fs.writeFile(path.join(AIRING_DIR, `${idKey}.json`), JSON.stringify(bundle.episodes));
       }
-      compactAiringItems[idKey] = {
+      const compactEntry = {
         slugs: bucketCache.get(bucketOf(idKey))?.items?.[idKey]?.slugs || null,
         detail: bundle.detail,
         episodes: {
@@ -381,6 +416,8 @@ async function main() {
           data: null,
         },
       };
+      compactAiringItems[idKey] = compactEntry;
+      await fs.writeFile(path.join(AIRING_DETAIL_DIR, `${idKey}.json`), JSON.stringify(compactEntry));
     })
   );
 

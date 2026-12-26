@@ -30,10 +30,11 @@ function writeHelperFile(relPath, marker, content) {
 
 writeHelperFile(
   'utils/ExpoVideoHlsPrefetcher.kt',
-  'ANIPLAY_HLS_PREFETCH_V5',
-  `// ANIPLAY_HLS_PREFETCH_V5
+  'ANIPLAY_HLS_PREFETCH_V10',
+  `// ANIPLAY_HLS_PREFETCH_V10
 package expo.modules.video
 
+import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -42,19 +43,31 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cronet.CronetDataSource
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import org.chromium.net.CronetEngine
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 
 @OptIn(UnstableApi::class)
 object ExpoVideoHlsPrefetcher {
@@ -62,8 +75,271 @@ object ExpoVideoHlsPrefetcher {
   private const val MAX_CACHE_TOTAL_BYTES = 28L * 1024L * 1024L
   private const val MAX_CACHED_SEGMENTS = 10
   private const val ENTRY_TTL_MS = 180_000L
+  private const val PLAYLIST_CACHE_TTL_MS = 120_000L
+  private const val MAX_CACHED_PLAYLISTS = 16
+  private const val INITIAL_BITRATE_ESTIMATE_BPS = 1_200_000L
   private const val DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
+
+  private data class DohCacheEntry(val addresses: List<InetAddress>, val expiresAtMs: Long)
+
+  private val dohCache = ConcurrentHashMap<String, DohCacheEntry>()
+  private val dohNegativeCache = ConcurrentHashMap<String, Long>()
+  private val dohHostLocks = ConcurrentHashMap<String, Any>()
+
+  private const val CRONET_HOST_TTL_MS = 15L * 60L * 1000L
+  @Volatile var cronetFallbackEnabled: Boolean = true
+  @Volatile private var cronetEngine: CronetEngine? = null
+  @Volatile private var cronetInitAttempted: Boolean = false
+  private val cronetLock = Any()
+  private val cronetPreferredHosts = ConcurrentHashMap<String, Long>()
+  private val cronetDisabledHosts = ConcurrentHashMap<String, Long>()
+  private val cronetExecutor by lazy {
+    Executors.newCachedThreadPool { r ->
+      Thread(r, "aniplay-cronet").apply { isDaemon = true }
+    }
+  }
+
+  fun initCronet(context: Context) {
+    if (cronetEngine != null || cronetInitAttempted) return
+    synchronized(cronetLock) {
+      if (cronetEngine != null || cronetInitAttempted) return
+      cronetInitAttempted = true
+      try {
+        cronetEngine = CronetEngine.Builder(context.applicationContext)
+          .enableHttp2(true)
+          .enableQuic(true)
+          .enableBrotli(true)
+          .enableNetworkQualityEstimator(true)
+          .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_IN_MEMORY, 8L * 1024L * 1024L)
+          .build()
+      } catch (_: Throwable) {
+        cronetEngine = null
+      }
+    }
+  }
+
+  fun isCronetReady(): Boolean = cronetEngine != null
+
+  fun isCronetPreferredForHost(host: String): Boolean {
+    val until = cronetPreferredHosts[host] ?: return false
+    if (System.currentTimeMillis() >= until) {
+      cronetPreferredHosts.remove(host)
+      return false
+    }
+    return true
+  }
+
+  fun isCronetDisabledForHost(host: String): Boolean {
+    val until = cronetDisabledHosts[host] ?: return false
+    if (System.currentTimeMillis() >= until) {
+      cronetDisabledHosts.remove(host)
+      return false
+    }
+    return true
+  }
+
+  fun markHostPreferCronet(host: String) {
+    if (cronetPreferredHosts.size > 128) cronetPreferredHosts.clear()
+    cronetPreferredHosts[host] = System.currentTimeMillis() + CRONET_HOST_TTL_MS
+  }
+
+  fun markHostDisableCronet(host: String) {
+    cronetPreferredHosts.remove(host)
+    if (cronetDisabledHosts.size > 128) cronetDisabledHosts.clear()
+    cronetDisabledHosts[host] = System.currentTimeMillis() + CRONET_HOST_TTL_MS
+  }
+
+  fun createCronetDataSource(headers: Map<String, String>): HttpDataSource? {
+    val engine = cronetEngine ?: return null
+    return try {
+      CronetDataSource.Factory(engine, cronetExecutor)
+        .setConnectionTimeoutMs(5000)
+        .setReadTimeoutMs(12000)
+        .setResetTimeoutOnRedirects(true)
+        .apply {
+          val clean = headers.filterKeys { !it.startsWith("X-AniPlay-", ignoreCase = true) }
+          if (clean.isNotEmpty()) setDefaultRequestProperties(clean)
+          setUserAgent(clean["User-Agent"] ?: DEFAULT_UA)
+        }
+        .createDataSource()
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private val dohClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .dns(Dns.SYSTEM)
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .connectTimeout(2500, TimeUnit.MILLISECONDS)
+      .readTimeout(3000, TimeUnit.MILLISECONDS)
+      .retryOnConnectionFailure(true)
+      .build()
+  }
+
+  private val DOH_ENDPOINTS = listOf(
+    "https://1.1.1.1/dns-query",
+    "https://1.0.0.1/dns-query",
+    "https://8.8.8.8/resolve",
+    "https://8.8.4.4/resolve",
+  )
+
+  private fun isIpLiteral(hostname: String): Boolean {
+    if (hostname.contains(':')) return true
+    val parts = hostname.split('.')
+    if (parts.size != 4) return false
+    return parts.all { p -> p.isNotEmpty() && p.length <= 3 && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
+  }
+
+  private fun isSinkholeOrInvalidAddr(addr: InetAddress, forHostname: String): Boolean {
+    if (addr.isMulticastAddress) return true
+    if (forHostname.equals("localhost", ignoreCase = true)) return false
+    val lowerHost = forHostname.lowercase()
+    val isLocalDomain = lowerHost.endsWith(".local") || lowerHost.endsWith(".lan")
+    if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress) return true
+    // Reject RFC1918 site-local DNS hijacks (e.g., router/captive-portal returning 192.168.4.1 for public CDNs)
+    if (!isLocalDomain && addr.isSiteLocalAddress) return true
+    val hostAddr = addr.hostAddress?.lowercase()?.trim() ?: return false
+    return hostAddr == "0.0.0.0" ||
+      hostAddr == "::" ||
+      hostAddr == "0:0:0:0:0:0:0:0" ||
+      hostAddr == "::1" ||
+      hostAddr == "0:0:0:0:0:0:0:1" ||
+      hostAddr.startsWith("127.")
+  }
+
+  private fun sortPreferIPv4(addrs: List<InetAddress>): List<InetAddress> =
+    if (addrs.size <= 1) addrs else addrs.sortedBy { if (it is Inet4Address) 0 else 1 }
+
+  private fun parseNumericDohAddr(hostname: String, ipStr: String): InetAddress? {
+    val clean = ipStr.trim().substringBefore('%')
+    if (!clean.contains(':')) {
+      val parts = clean.split('.')
+      if (parts.size != 4) return null
+      val bytes = ByteArray(4)
+      for (i in 0 until 4) {
+        val v = parts[i].toIntOrNull() ?: return null
+        if (v !in 0..255) return null
+        bytes[i] = v.toByte()
+      }
+      return try { InetAddress.getByAddress(hostname, bytes) } catch (_: Throwable) { null }
+    }
+    val dc = clean.indexOf("::")
+    if (dc != clean.lastIndexOf("::")) return null
+    val left = if (dc >= 0) {
+      val s = clean.substring(0, dc)
+      if (s.isEmpty()) emptyList() else s.split(':')
+    } else clean.split(':')
+    val right = if (dc >= 0) {
+      val s = clean.substring(dc + 2)
+      if (s.isEmpty()) emptyList() else s.split(':')
+    } else emptyList()
+    if ((dc >= 0 && left.size + right.size > 7) || (dc < 0 && left.size != 8)) return null
+    val zeroGroups = 8 - (left.size + right.size)
+    if (zeroGroups < 0) return null
+    val groups = ArrayList<Int>(8)
+    for (p in left) { val v = p.toIntOrNull(16) ?: return null; if (v !in 0..0xFFFF) return null; groups.add(v) }
+    repeat(zeroGroups) { groups.add(0) }
+    for (p in right) { val v = p.toIntOrNull(16) ?: return null; if (v !in 0..0xFFFF) return null; groups.add(v) }
+    if (groups.size != 8) return null
+    val bytes = ByteArray(16)
+    for (i in 0 until 8) {
+      bytes[i * 2] = ((groups[i] shr 8) and 0xFF).toByte()
+      bytes[i * 2 + 1] = (groups[i] and 0xFF).toByte()
+    }
+    return try { InetAddress.getByAddress(hostname, bytes) } catch (_: Throwable) { null }
+  }
+
+  private fun queryDoh(hostname: String, rrType: String): Pair<List<InetAddress>, Long> {
+    val enc = try { URLEncoder.encode(hostname, "UTF-8") } catch (_: Throwable) { hostname }
+    val wantType = if (rrType == "AAAA") 28 else 1
+    for (endpoint in DOH_ENDPOINTS) {
+      try {
+        val req = Request.Builder()
+          .url("$endpoint?name=$enc&type=$rrType")
+          .header("Accept", "application/dns-json")
+          .build()
+        dohClient.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) continue
+          val bodyStr = resp.body?.string() ?: continue
+          val answers = JSONObject(bodyStr).optJSONArray("Answer") ?: continue
+          val resolved = ArrayList<InetAddress>(answers.length())
+          var minTtlSec = 120L
+          for (i in 0 until answers.length()) {
+            val item = answers.optJSONObject(i) ?: continue
+            if (item.optInt("type", -1) != wantType) continue
+            val data = item.optString("data", "").trim()
+            if (data.isEmpty()) continue
+            val addr = parseNumericDohAddr(hostname, data) ?: continue
+            if (!isSinkholeOrInvalidAddr(addr, hostname)) {
+              resolved.add(addr)
+              val ttl = item.optLong("TTL", 120L)
+              if (ttl > 0 && ttl < minTtlSec) minTtlSec = ttl
+            }
+          }
+          if (resolved.isNotEmpty()) {
+            return Pair(resolved, (minTtlSec * 1000L).coerceIn(60_000L, 300_000L))
+          }
+        }
+      } catch (_: Throwable) {}
+    }
+    return Pair(emptyList(), 20_000L)
+  }
+
+  private val resilientVideoDns: Dns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+      val trimmed = hostname.trim()
+      if (trimmed.isEmpty()) throw UnknownHostException("Empty hostname")
+      if (isIpLiteral(trimmed) || trimmed.equals("localhost", ignoreCase = true)) {
+        return Dns.SYSTEM.lookup(trimmed)
+      }
+      val key = trimmed.lowercase()
+      val now = System.currentTimeMillis()
+      val cached = dohCache[key]
+      if (cached != null && now < cached.expiresAtMs && cached.addresses.isNotEmpty()) {
+        return cached.addresses
+      }
+      val sysValid = try {
+        Dns.SYSTEM.lookup(trimmed).filter { !isSinkholeOrInvalidAddr(it, trimmed) }
+      } catch (_: Throwable) {
+        emptyList()
+      }
+      if (sysValid.isNotEmpty()) {
+        return sortPreferIPv4(sysValid)
+      }
+      val lock = dohHostLocks.computeIfAbsent(key) { Any() }
+      val dohAddrs = synchronized(lock) {
+        val nowLocked = System.currentTimeMillis()
+        val recheck = dohCache[key]
+        if (recheck != null && nowLocked < recheck.expiresAtMs && recheck.addresses.isNotEmpty()) {
+          return@synchronized recheck.addresses
+        }
+        val negUntil = dohNegativeCache[key]
+        if (negUntil != null && nowLocked < negUntil) {
+          return@synchronized emptyList()
+        }
+        var (addrs, ttlMs) = queryDoh(trimmed, "A")
+        if (addrs.isEmpty()) {
+          val v6 = queryDoh(trimmed, "AAAA")
+          addrs = v6.first
+          ttlMs = v6.second
+        }
+        if (addrs.isNotEmpty()) {
+          val sorted = sortPreferIPv4(addrs)
+          if (dohCache.size >= 512) dohCache.clear()
+          dohCache[key] = DohCacheEntry(sorted, System.currentTimeMillis() + ttlMs)
+          dohNegativeCache.remove(key)
+          sorted
+        } else {
+          dohNegativeCache[key] = System.currentTimeMillis() + 20_000L
+          emptyList()
+        }
+      }
+      if (dohAddrs.isNotEmpty()) return dohAddrs
+      throw UnknownHostException("Unable to resolve host via System DNS or DoH: $trimmed")
+    }
+  }
 
   val videoOkHttpClient: OkHttpClient by lazy {
     val dispatcher = Dispatcher().apply {
@@ -71,12 +347,13 @@ object ExpoVideoHlsPrefetcher {
       maxRequestsPerHost = 12
     }
     OkHttpClient.Builder()
+      .dns(resilientVideoDns)
       .dispatcher(dispatcher)
       .connectionPool(ConnectionPool(16, 120, TimeUnit.SECONDS))
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-      .connectTimeout(5, TimeUnit.SECONDS)
-      .readTimeout(12, TimeUnit.SECONDS)
-      .writeTimeout(12, TimeUnit.SECONDS)
+      .connectTimeout(3500, TimeUnit.MILLISECONDS)
+      .readTimeout(6500, TimeUnit.MILLISECONDS)
+      .writeTimeout(6500, TimeUnit.MILLISECONDS)
       .retryOnConnectionFailure(true)
       .followRedirects(true)
       .followSslRedirects(true)
@@ -240,10 +517,20 @@ object ExpoVideoHlsPrefetcher {
     }
   }
 
+  private data class CachedPlaylistEntry(
+    val text: String,
+    val resolvedUri: Uri,
+    val responseHeaders: Map<String, List<String>>,
+    val createdAt: Long,
+  )
+
   private val knownSegmentUrls = ConcurrentHashMap<String, SegmentLocator>()
   private val playlistSegments = ConcurrentHashMap<String, List<String>>()
+  private val playlistDurations = ConcurrentHashMap<String, List<Double>>()
   private val playlistEpochs = ConcurrentHashMap<String, Long>()
   private val playlistHashes = ConcurrentHashMap<String, Int>()
+  private val playlistTextCache = ConcurrentHashMap<String, CachedPlaylistEntry>()
+  private val standbyAttemptedVariants = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
   private val masterVariants = ConcurrentHashMap<String, Boolean>()
   private val playlistVodFlags = ConcurrentHashMap<String, Boolean>()
   private val variantToMaster = ConcurrentHashMap<String, String>()
@@ -260,8 +547,11 @@ object ExpoVideoHlsPrefetcher {
     segmentCache.clear()
     knownSegmentUrls.clear()
     playlistSegments.clear()
+    playlistDurations.clear()
     playlistEpochs.clear()
     playlistHashes.clear()
+    playlistTextCache.clear()
+    standbyAttemptedVariants.clear()
     masterVariants.clear()
     playlistVodFlags.clear()
     variantToMaster.clear()
@@ -270,6 +560,23 @@ object ExpoVideoHlsPrefetcher {
     alignedStandbyPlaylists.clear()
     inFlightUrls.clear()
     if (curEpoch > 100_000L) playlistEpoch.set(1L)
+  }
+
+  fun trimMemory(aggressive: Boolean = false) {
+    segmentCache.values.forEach { it.markFailed() }
+    segmentCache.clear()
+    playlistTextCache.clear()
+    inFlightUrls.clear()
+    if (aggressive) {
+      knownSegmentUrls.clear()
+      playlistSegments.clear()
+      playlistDurations.clear()
+      standbyAttemptedVariants.clear()
+      alignedStandbyPlaylists.clear()
+      if (dohCache.size > 64) dohCache.clear()
+      if (cronetPreferredHosts.size > 64) cronetPreferredHosts.clear()
+      if (cronetDisabledHosts.size > 64) cronetDisabledHosts.clear()
+    }
   }
 
   fun setStandbyStream(primaryUrl: String?, standbyUrl: String?, referer: String?) {
@@ -323,7 +630,7 @@ object ExpoVideoHlsPrefetcher {
 
   fun normalizePlaylistManifest(text: String, preferredAudio: String): String {
     if (!text.contains("#EXTM3U")) return text
-    if (!text.contains("#EXT-X-MEDIA:") && !text.contains("#EXT-X-STREAM-INF:")) return text
+    if (!text.contains("#EXT-X-MEDIA:") && !text.contains("#EXT-X-STREAM-INF:") && !text.contains("#EXT-X-I-FRAME-STREAM-INF:")) return text
 
     val wantDub = preferredAudio.equals("en", ignoreCase = true) || preferredAudio.equals("dub", ignoreCase = true)
     val lines = text.lines()
@@ -343,6 +650,11 @@ object ExpoVideoHlsPrefetcher {
     for (i in lines.indices) {
       val line = lines[i]
       val trimmed = line.trim()
+      if (trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF:", ignoreCase = true)) {
+        // Strip trick-play I-frame thumbnail playlists (e.g. 40kbps 480x360 iframes-f3-v1-a1.m3u8)
+        // so ExoPlayer never exposes them as broken "360p 0.0 Mbps" playable video tracks.
+        continue
+      }
       var updated = line
 
       if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.contains("TYPE=AUDIO", ignoreCase = true)) {
@@ -373,7 +685,7 @@ object ExpoVideoHlsPrefetcher {
             }
           }
           val label = canonicalResLabel(height)
-          if (label != null) {
+          if (label != null && (height >= 430 || (Regex("\\\\bBANDWIDTH=(\\\\d+)", RegexOption.IGNORE_CASE).find(updated)?.groupValues?.get(1)?.toLongOrNull() ?: 0L) < 700_000L)) {
             val nameMatch = Regex("\\\\bNAME=\\\\x22(\\\\d{3,4}p)\\\\x22", RegexOption.IGNORE_CASE).find(updated)
             if (nameMatch != null && !nameMatch.groupValues[1].equals(label, ignoreCase = true)) {
               updated = updated.replace(Regex("\\\\bNAME=\\\\x22\\\\d{3,4}p\\\\x22", RegexOption.IGNORE_CASE), "NAME=$q$label$q")
@@ -558,6 +870,7 @@ object ExpoVideoHlsPrefetcher {
       val evictKey = playlistSegments.keys.firstOrNull { it != playlistUrl }
       if (evictKey != null) {
         playlistSegments.remove(evictKey)
+        playlistDurations.remove(evictKey)
         playlistEpochs.remove(evictKey)
         playlistHashes.remove(evictKey)
       }
@@ -566,6 +879,7 @@ object ExpoVideoHlsPrefetcher {
       knownSegmentUrls.clear()
     }
     playlistSegments[playlistUrl] = resolvedSegs
+    playlistDurations[playlistUrl] = resolvedDurs
     playlistEpochs[playlistUrl] = epoch
     playlistHashes[playlistUrl] = h
     val isVod =
@@ -577,10 +891,24 @@ object ExpoVideoHlsPrefetcher {
     resolvedSegs.forEachIndexed { idx, segUrl ->
       knownSegmentUrls[segUrl] = SegmentLocator(playlistUrl, idx, total, epoch, gen, hasMulti)
     }
+    // Defer standby playlist probing until seg1+ (inside prefetchNext) so initial startup gets 100% uncontested bandwidth.
+  }
 
-    if (resolvedSegs.size >= 4 && allowBackgroundPrefetch) {
-      prepareStandbyForVariant(playlistUrl, resolvedDurs, resolvedSegs.size)
+  private fun cachePlaylistText(url: String, text: String, resolvedUri: Uri, respHeaders: Map<String, List<String>>) {
+    if (playlistTextCache.size >= MAX_CACHED_PLAYLISTS) {
+      val oldest = playlistTextCache.entries.minByOrNull { it.value.createdAt }?.key
+      if (oldest != null) playlistTextCache.remove(oldest)
     }
+    playlistTextCache[url] = CachedPlaylistEntry(text, resolvedUri, respHeaders, System.currentTimeMillis())
+  }
+
+  fun getCachedPlaylist(url: String): Pair<String, Pair<Uri, Map<String, List<String>>>>? {
+    val e = playlistTextCache[url] ?: return null
+    if (System.currentTimeMillis() - e.createdAt > PLAYLIST_CACHE_TTL_MS) {
+      playlistTextCache.remove(url, e)
+      return null
+    }
+    return e.text to (e.resolvedUri to e.responseHeaders)
   }
 
   fun lookupSegment(url: String): SegmentLocator? = knownSegmentUrls[url]
@@ -605,6 +933,12 @@ object ExpoVideoHlsPrefetcher {
 
   fun prefetchNext(locator: SegmentLocator, requestHeaders: Map<String, String>) {
     if (!allowBackgroundPrefetch) return
+    if (locator.index >= 1 && standbyAttemptedVariants.add(locator.playlistUrl)) {
+      val durs = playlistDurations[locator.playlistUrl]
+      if (durs != null && durs.size >= 4) {
+        prepareStandbyForVariant(locator.playlistUrl, durs, durs.size)
+      }
+    }
     val nextIdx = locator.index + 1
     // Every 4th segment intentionally bypasses prefetch so DefaultBandwidthMeter samples real upstream speed without wasted bytes
     if (nextIdx % 4 == 0) return
@@ -741,7 +1075,7 @@ object ExpoVideoHlsPrefetcher {
         if (!origin.isNullOrEmpty()) headers["Origin"] = origin
         headers["User-Agent"] = if (!userAgent.isNullOrEmpty()) userAgent else DEFAULT_UA
 
-        fun fetchText(target: String): Pair<String, String>? {
+        fun fetchText(target: String): Triple<String, String, Map<String, List<String>>>? {
           val rb = Request.Builder().url(target).get()
           headers.forEach { (k, v) -> rb.header(k, v) }
           videoOkHttpClient.newCall(rb.build()).execute().use { r ->
@@ -749,37 +1083,61 @@ object ExpoVideoHlsPrefetcher {
             val b = r.body ?: return null
             val txt = b.string()
             if (txt.length > 512 * 1024 || !txt.contains("#EXTM3U")) return null
-            return r.request.url.toString() to txt
+            return Triple(r.request.url.toString(), txt, r.headers.toMultimap())
           }
         }
 
-        val (finalMasterUrl, masterText) = fetchText(videoUrl) ?: return@execute
+        val (finalMasterUrl, rawMasterText, masterRespHdrs) = fetchText(videoUrl) ?: return@execute
+        val masterText = normalizePlaylistManifest(rawMasterText, "ja")
+        val masterUri = Uri.parse(finalMasterUrl)
+        cachePlaylistText(videoUrl, masterText, masterUri, masterRespHdrs)
+        if (finalMasterUrl != videoUrl) {
+          cachePlaylistText(finalMasterUrl, masterText, masterUri, masterRespHdrs)
+        }
+        onPlaylistLoaded(finalMasterUrl, masterText, headers)
+
         var levelUrl = finalMasterUrl
         var levelText = masterText
         if (masterText.contains("#EXT-X-STREAM-INF:")) {
           masterVariants[finalMasterUrl] = masterText.split("#EXT-X-STREAM-INF:").size > 2
           val masterLines = masterText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-          // Warm lowest-bandwidth variant if multi-variant so AdaptiveTrackSelection fast-start hits RAM cleanly
-          var picked: String? = null
+          // Match AdaptiveTrackSelection's exact fast-start pick: highest calibrated bandwidth <= INITIAL_BITRATE_ESTIMATE_BPS (720p on default 1.2Mbps)
+          var bestFitUrl: String? = null
+          var bestFitBw = -1L
+          var lowestUrl: String? = null
           var lowestBw = Long.MAX_VALUE
           for (i in masterLines.indices) {
             if (masterLines[i].startsWith("#EXT-X-STREAM-INF:") && i + 1 < masterLines.size) {
               val bw = Regex("BANDWIDTH=([0-9]+)").find(masterLines[i])?.groupValues?.get(1)?.toLongOrNull() ?: 9_999_999L
               val cand = masterLines[i + 1]
-              if (!cand.startsWith("#") && bw < lowestBw) {
-                lowestBw = bw
-                picked = try { URI(finalMasterUrl).resolve(cand).toString() } catch (_: Throwable) { null }
+              if (!cand.startsWith("#")) {
+                val resolved = try { URI(finalMasterUrl).resolve(cand).toString() } catch (_: Throwable) { null }
+                if (resolved != null) {
+                  if (bw <= INITIAL_BITRATE_ESTIMATE_BPS && bw > bestFitBw) {
+                    bestFitBw = bw
+                    bestFitUrl = resolved
+                  }
+                  if (bw < lowestBw) {
+                    lowestBw = bw
+                    lowestUrl = resolved
+                  }
+                }
               }
             }
           }
-          val firstVariant = picked ?: masterLines.firstOrNull { !it.startsWith("#") }?.let {
+          val firstVariant = bestFitUrl ?: lowestUrl ?: masterLines.firstOrNull { !it.startsWith("#") }?.let {
             try { URI(finalMasterUrl).resolve(it).toString() } catch (_: Throwable) { null }
           }
           if (firstVariant != null) {
-            val pair = fetchText(firstVariant)
-            if (pair != null) {
-              levelUrl = pair.first
-              levelText = pair.second
+            val triple = fetchText(firstVariant)
+            if (triple != null) {
+              levelUrl = triple.first
+              levelText = triple.second
+              val levelUri = Uri.parse(levelUrl)
+              cachePlaylistText(firstVariant, levelText, levelUri, triple.third)
+              if (levelUrl != firstVariant) {
+                cachePlaylistText(levelUrl, levelText, levelUri, triple.third)
+              }
             }
           }
         }
@@ -836,6 +1194,9 @@ class PrefetchingHlsDataSource(
       if (e.responseCode == 401 || e.responseCode == 403 || e.responseCode == 410) {
         throw IOException("HTTP_\${e.responseCode}_TOKEN_EXPIRED", e)
       }
+      if (e.responseCode == 404 || e.responseCode == 500 || e.responseCode == 502 || e.responseCode == 503 || e.responseCode == 504) {
+        throw IOException("HTTP_\${e.responseCode}_UPSTREAM_ERROR", e)
+      }
       throw e
     }
   }
@@ -871,6 +1232,21 @@ class PrefetchingHlsDataSource(
     dataSpec.httpRequestHeaders.forEach { (k, v) -> mergedHeaders[k] = v }
 
     val locator = ExpoVideoHlsPrefetcher.lookupSegment(url)
+    if (locator == null && (url.contains(".m3u8", ignoreCase = true) || url.contains("/master.txt", ignoreCase = true))) {
+      val cachedPl = ExpoVideoHlsPrefetcher.getCachedPlaylist(url)
+      if (cachedPl != null) {
+        val prefAudio = baseHeaders["X-AniPlay-Preferred-Audio"]
+          ?: baseHeaders["x-aniplay-preferred-audio"]
+          ?: "ja"
+        val normalized = ExpoVideoHlsPrefetcher.normalizePlaylistManifest(cachedPl.first, prefAudio)
+        val outBytes = normalized.toByteArray(Charsets.UTF_8)
+        cachedUri = cachedPl.second.first
+        cachedResponseHeaders = cachedPl.second.second
+        normalizedBytes = outBytes
+        normalizedPos = 0
+        return outBytes.size.toLong()
+      }
+    }
     if (locator != null) {
       // Trigger cursor-locked i+1 prefetch when in Green Zone (skips on Red Zone or every 4th upstream sample chunk)
       ExpoVideoHlsPrefetcher.prefetchNext(locator, mergedHeaders)
@@ -1103,6 +1479,139 @@ class PrefetchingHlsDataSource(
     }
   }
 }
+
+/**
+ * Hybrid transport router: keeps OkHttp + resilientVideoDns (RFC1918 hijack blocking + DoH)
+ * as the default path, and seamlessly fails over per-host to Chromium Cronet (HTTP/3 QUIC,
+ * BoringSSL TLS stack, connection migration) on SSL/cert or transport failures.
+ */
+@OptIn(UnstableApi::class)
+class HybridCronetOkHttpDataSource(
+  private val okHttpSource: HttpDataSource,
+  private val baseHeaders: Map<String, String>,
+) : HttpDataSource {
+  private val listeners = ArrayList<TransferListener>(4)
+  private var cronetSource: HttpDataSource? = null
+  private var active: HttpDataSource = okHttpSource
+
+  private fun isCronetFallbackTrigger(error: Throwable): Boolean {
+    var cause: Throwable? = error
+    var depth = 0
+    while (cause != null && depth < 6) {
+      if (cause is SSLException ||
+        cause is ConnectException ||
+        cause is SocketTimeoutException ||
+        cause is ProtocolException
+      ) {
+        return true
+      }
+      cause = cause.cause
+      depth++
+    }
+    return false
+  }
+
+  private fun ensureCronetSource(): HttpDataSource? {
+    cronetSource?.let { return it }
+    val created = ExpoVideoHlsPrefetcher.createCronetDataSource(baseHeaders) ?: return null
+    for (tl in listeners) created.addTransferListener(tl)
+    cronetSource = created
+    return created
+  }
+
+  override fun addTransferListener(transferListener: TransferListener) {
+    listeners.add(transferListener)
+    okHttpSource.addTransferListener(transferListener)
+    cronetSource?.addTransferListener(transferListener)
+  }
+
+  override fun open(dataSpec: DataSpec): Long {
+    val host = dataSpec.uri.host?.lowercase()
+    val canCronet = ExpoVideoHlsPrefetcher.cronetFallbackEnabled &&
+      ExpoVideoHlsPrefetcher.isCronetReady() &&
+      host != null &&
+      !ExpoVideoHlsPrefetcher.isCronetDisabledForHost(host)
+
+    if (canCronet && ExpoVideoHlsPrefetcher.isCronetPreferredForHost(host!!)) {
+      val cr = ensureCronetSource()
+      if (cr != null) {
+        try {
+          active = cr
+          return cr.open(dataSpec)
+        } catch (_: IOException) {
+          try { cr.close() } catch (_: Throwable) {}
+          ExpoVideoHlsPrefetcher.markHostDisableCronet(host)
+          active = okHttpSource
+        }
+      }
+    }
+
+    return try {
+      active = okHttpSource
+      okHttpSource.open(dataSpec)
+    } catch (okErr: HttpDataSource.HttpDataSourceException) {
+      if (!canCronet || !isCronetFallbackTrigger(okErr)) throw okErr
+      try { okHttpSource.close() } catch (_: Throwable) {}
+      val cr = ensureCronetSource() ?: throw okErr
+      try {
+        active = cr
+        val len = cr.open(dataSpec)
+        ExpoVideoHlsPrefetcher.markHostPreferCronet(host!!)
+        len
+      } catch (_: IOException) {
+        try { cr.close() } catch (_: Throwable) {}
+        ExpoVideoHlsPrefetcher.markHostDisableCronet(host!!)
+        active = okHttpSource
+        throw okErr
+      }
+    }
+  }
+
+  override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+    active.read(buffer, offset, length)
+
+  override fun getUri(): Uri? = active.uri
+
+  override fun getResponseCode(): Int = active.responseCode
+
+  override fun getResponseHeaders(): Map<String, List<String>> = active.responseHeaders
+
+  override fun setRequestProperty(name: String, value: String) {
+    okHttpSource.setRequestProperty(name, value)
+    cronetSource?.setRequestProperty(name, value)
+  }
+
+  override fun clearRequestProperty(name: String) {
+    okHttpSource.clearRequestProperty(name)
+    cronetSource?.clearRequestProperty(name)
+  }
+
+  override fun clearAllRequestProperties() {
+    okHttpSource.clearAllRequestProperties()
+    cronetSource?.clearAllRequestProperties()
+  }
+
+  override fun close() {
+    try {
+      active.close()
+    } finally {
+      active = okHttpSource
+    }
+  }
+
+  class Factory(
+    private val okHttpFactory: HttpDataSource.Factory,
+    private val baseHeaders: Map<String, String>,
+  ) : HttpDataSource.Factory {
+    override fun createDataSource(): HttpDataSource =
+      HybridCronetOkHttpDataSource(okHttpFactory.createDataSource(), baseHeaders)
+
+    override fun setDefaultRequestProperties(defaultRequestProperties: Map<String, String>): HttpDataSource.Factory {
+      okHttpFactory.setDefaultRequestProperties(defaultRequestProperties)
+      return this
+    }
+  }
+}
 `
 );
 
@@ -1127,7 +1636,7 @@ patchFile('records/BufferOptions.kt', 'minBufferAfterRebuffer', (src) =>
   )
 );
 
-patchFile('player/VideoPlayerLoadControl.kt', 'ANIPLAY_LOAD_CONTROL_V3', (src) => {
+patchFile('player/VideoPlayerLoadControl.kt', 'ANIPLAY_LOAD_CONTROL_V5', (src) => {
   let out = src;
   if (!out.includes('import androidx.media3.exoplayer.upstream.DefaultAllocator')) {
     out = out.replace(
@@ -1135,34 +1644,56 @@ patchFile('player/VideoPlayerLoadControl.kt', 'ANIPLAY_LOAD_CONTROL_V3', (src) =
       'import androidx.media3.exoplayer.upstream.DefaultAllocator\nimport expo.modules.video.records.BufferOptions'
     );
   }
-  out = out.replace(/\/\/ ANIPLAY_LOAD_CONTROL_V[12].*\r?\n/g, '');
+  out = out.replace(/\/\/ ANIPLAY_LOAD_CONTROL_V[12345].*\r?\n/g, '');
+  // Remove any previously misplaced helper between @UnstableApi and class declaration
+  out = out.replace(/@UnstableApi\s*\r?\nprivate fun computeSafeTargetBufferBytes\(\): Int \{[\s\S]*?\}\s*\r?\n\s*class VideoPlayerLoadControl/, '@UnstableApi\nclass VideoPlayerLoadControl');
+  if (!out.includes('private fun computeSafeTargetBufferBytes')) {
+    out = out.replace(
+      '@UnstableApi\nclass VideoPlayerLoadControl',
+      `// ANIPLAY_LOAD_CONTROL_V5: Heap-scaled targetBufferBytes (16-64MB) + deeper mobile buffer cushion
+private fun computeSafeTargetBufferBytes(): Int {
+  val maxHeap = Runtime.getRuntime().maxMemory()
+  return (maxHeap / 8L).coerceIn(16L * 1024L * 1024L, 64L * 1024L * 1024L).toInt()
+}
+
+@UnstableApi
+class VideoPlayerLoadControl`
+    );
+  }
   out = out.replace(
     'class VideoPlayerLoadControl : DefaultLoadControl() {',
-    `// ANIPLAY_LOAD_CONTROL_V3
-class VideoPlayerLoadControl : DefaultLoadControl(
+    `class VideoPlayerLoadControl : DefaultLoadControl(
   DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
-  20_000,
+  25_000,
   50_000,
   1_500,
   4_500,
-  DEFAULT_TARGET_BUFFER_BYTES,
+  computeSafeTargetBufferBytes(),
   true,
   20_000,
   true
 ) {`
   );
   out = out.replace(
-    /class VideoPlayerLoadControl : DefaultLoadControl\(\s*\n\s*DefaultAllocator\(true, C\.DEFAULT_BUFFER_SEGMENT_SIZE\)/,
-    '// ANIPLAY_LOAD_CONTROL_V3\nclass VideoPlayerLoadControl : DefaultLoadControl(\n  DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)'
-  );
-  out = out.replace(
-    /20_000,\s*50_000,\s*(?:800|1_200|1_500),\s*(?:2_500|3_000|4_500),\s*DEFAULT_TARGET_BUFFER_BYTES,\s*(?:DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS|true),/g,
-    `20_000,
+    /20_000,\s*50_000,\s*(?:800|1_200|1_500),\s*(?:2_500|3_000|4_500),\s*(?:DEFAULT_TARGET_BUFFER_BYTES|computeSafeTargetBufferBytes\(\)),\s*(?:DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS|true),/g,
+    `25_000,
   50_000,
   1_500,
   4_500,
-  DEFAULT_TARGET_BUFFER_BYTES,
+  computeSafeTargetBufferBytes(),
   true,`
+  );
+  out = out.replace(
+    `    targetBufferBytesOverwrite = if (bufferOptions.maxBufferBytes == 0L) {
+      C.LENGTH_UNSET
+    } else {
+      bufferOptions.maxBufferBytes.toInt()
+    }`,
+    `    targetBufferBytesOverwrite = if (bufferOptions.maxBufferBytes == 0L) {
+      computeSafeTargetBufferBytes()
+    } else {
+      bufferOptions.maxBufferBytes.toInt().coerceIn(8 * 1024 * 1024, 96 * 1024 * 1024)
+    }`
   );
   out = out.replace(
     `      minBufferUs = Util.msToUs(value)
@@ -1267,7 +1798,7 @@ internal class ExpoVideoCacheKeyFactory(
 `;
 });
 
-patchFile('utils/DataSourceUtils.kt', 'ANIPLAY_TIMEOUT_V7', (src) => {
+patchFile('utils/DataSourceUtils.kt', 'ANIPLAY_TIMEOUT_V8', (src) => {
   let out = src;
   if (!out.includes('OkHttpClient')) {
     out = out.replace(
@@ -1288,13 +1819,13 @@ import androidx.media3.datasource.TransferListener`
     );
   }
   out = out.replace(
-    /\/\/ ANIPLAY_TIMEOUT_V[234567][\s\S]*?(?=@OptIn\(UnstableApi::class\)\s*\r?\nfun buildBaseDataSourceFactory)/,
-    '// ANIPLAY_TIMEOUT_V7: Unified HTTP/2 OkHttp + Sliding-Window HLS Prefetch + Selective Segment Cache\n'
+    /\/\/ ANIPLAY_TIMEOUT_V[2345678][\s\S]*?(?=@OptIn\(UnstableApi::class\)\s*\r?\nfun buildBaseDataSourceFactory)/,
+    '// ANIPLAY_TIMEOUT_V8: Unified OkHttp+DoH with per-host Cronet QUIC/BoringSSL fallback + HLS Prefetch\n'
   );
-  if (!out.includes('ANIPLAY_TIMEOUT_V7')) {
+  if (!out.includes('ANIPLAY_TIMEOUT_V8')) {
     out = out.replace(
       '@OptIn(UnstableApi::class)\nfun buildBaseDataSourceFactory(',
-      '// ANIPLAY_TIMEOUT_V7: Unified HTTP/2 OkHttp + Sliding-Window HLS Prefetch + Selective Segment Cache\n@OptIn(UnstableApi::class)\nfun buildBaseDataSourceFactory('
+      '// ANIPLAY_TIMEOUT_V8: Unified OkHttp+DoH with per-host Cronet QUIC/BoringSSL fallback + HLS Prefetch\n@OptIn(UnstableApi::class)\nfun buildBaseDataSourceFactory('
     );
   }
 
@@ -1307,8 +1838,11 @@ fun buildBaseDataSourceFactory(
   cacheStorageKey: String? = null
 ): DataSource.Factory {
   return if (videoSource.uri?.scheme?.startsWith("http") == true) {
+    ExpoVideoHlsPrefetcher.initCronet(context)
     val okHttpFactory = buildOkHttpDataSourceFactory(context, videoSource, cacheStorageKey)
-    PrefetchingHlsDataSource.Factory(okHttpFactory, videoSource.headers ?: emptyMap())
+    val headers = videoSource.headers ?: emptyMap()
+    val hybridFactory = HybridCronetOkHttpDataSource.Factory(okHttpFactory, headers)
+    PrefetchingHlsDataSource.Factory(hybridFactory, headers)
   } else {
     DefaultDataSource.Factory(context)
   }
@@ -1334,7 +1868,7 @@ fun buildBaseDataSourceFactory(
   );
 
   out = out.replace(
-    /@OptIn\(UnstableApi::class\)\s*\r?\nfun buildCacheDataSourceFactory\([\s\S]*?\r?\n\}\s*\r?\n(?=@OptIn\(UnstableApi::class\)\s*\r?\nprivate fun buildCacheVariantRecorder)/,
+    /(?:@OptIn\(UnstableApi::class\)\s*\r?\nprivate class SelectiveHlsSegmentCacheDataSource\([\s\S]*?\r?\n\}\s*\r?\n)*@OptIn\(UnstableApi::class\)\s*\r?\nfun buildCacheDataSourceFactory\([\s\S]*?\r?\n\}\s*\r?\n(?=@OptIn\(UnstableApi::class\)\s*\r?\nprivate fun buildCacheVariantRecorder)/,
     `@OptIn(UnstableApi::class)
 private class SelectiveHlsSegmentCacheDataSource(
   private val cacheDataSource: DataSource,
@@ -1430,24 +1964,35 @@ fun buildCacheDataSourceFactory(
   return out;
 });
 
-patchFile('utils/TransportFallbackLoadErrorHandlingPolicy.kt', 'ANIPLAY_RETRY_V5', (src) => {
+patchFile('utils/TransportFallbackLoadErrorHandlingPolicy.kt', 'ANIPLAY_RETRY_V7', (src) => {
   let out = src;
-  out = out.replace(/\/\/ ANIPLAY_RETRY_V[234]\s*\r?\n/g, '// ANIPLAY_RETRY_V5\n');
+  out = out.replace(/\/\/ ANIPLAY_RETRY_V[23456]\s*\r?\n/g, '// ANIPLAY_RETRY_V7\n');
+  out = out.replace(
+    /override fun getMinimumLoadableRetryCount\(dataType: Int\): Int = \d+/,
+    'override fun getMinimumLoadableRetryCount(dataType: Int): Int = 2'
+  );
   if (!out.includes('override fun getMinimumLoadableRetryCount')) {
     out = out.replace(
       'internal class TransportFallbackLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {',
-      `// ANIPLAY_RETRY_V5
+      `// ANIPLAY_RETRY_V7
 internal class TransportFallbackLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
-  override fun getMinimumLoadableRetryCount(dataType: Int): Int = 3
+  override fun getMinimumLoadableRetryCount(dataType: Int): Int = 2
 
   private fun isAuthOrTokenExpired(error: Throwable?): Boolean {
     var cause = error
     var depth = 0
     while (cause != null && depth < MAX_CAUSE_DEPTH) {
       if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
-        if (cause.responseCode == 401 || cause.responseCode == 403 || cause.responseCode == 410) return true
+        if (cause.responseCode in listOf(401, 403, 404, 410, 500, 502, 503, 504)) return true
       }
-      if (cause.message?.contains("_TOKEN_EXPIRED") == true) return true
+      if (cause is javax.net.ssl.SSLHandshakeException ||
+        cause is javax.net.ssl.SSLPeerUnverifiedException ||
+        cause is java.security.cert.CertPathValidatorException
+      ) {
+        return true
+      }
+      val msg = cause.message ?: ""
+      if (msg.contains("_TOKEN_EXPIRED") || msg.contains("_UPSTREAM_ERROR")) return true
       cause = cause.cause
       depth++
     }
@@ -1462,28 +2007,37 @@ internal class TransportFallbackLoadErrorHandlingPolicy : DefaultLoadErrorHandli
     if (superDelay == androidx.media3.common.C.TIME_UNSET) {
       return androidx.media3.common.C.TIME_UNSET
     }
-    val step = (loadErrorInfo.errorCount - 1).coerceIn(0, 3)
-    return minOf(superDelay, minOf(900L, 150L * (1 shl step)))
+    val step = (loadErrorInfo.errorCount - 1).coerceIn(0, 2)
+    return minOf(superDelay, minOf(500L, 120L * (1 shl step)))
   }`
     );
   } else {
     out = out.replace(
-      /override fun getRetryDelayMsFor\(loadErrorInfo: LoadErrorHandlingPolicy\.LoadErrorInfo\): Long \{[\s\S]*?return minOf\(superDelay, minOf\(900L, 150L \* \(1 shl step\)\)\)\s*\}/,
+      /private fun isAuthOrTokenExpired\(error: Throwable\?\): Boolean \{[\s\S]*?return false\s*\}/,
       `private fun isAuthOrTokenExpired(error: Throwable?): Boolean {
     var cause = error
     var depth = 0
     while (cause != null && depth < MAX_CAUSE_DEPTH) {
       if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
-        if (cause.responseCode == 401 || cause.responseCode == 403 || cause.responseCode == 410) return true
+        if (cause.responseCode in listOf(401, 403, 404, 410, 500, 502, 503, 504)) return true
       }
-      if (cause.message?.contains("_TOKEN_EXPIRED") == true) return true
+      if (cause is javax.net.ssl.SSLHandshakeException ||
+        cause is javax.net.ssl.SSLPeerUnverifiedException ||
+        cause is java.security.cert.CertPathValidatorException
+      ) {
+        return true
+      }
+      val msg = cause.message ?: ""
+      if (msg.contains("_TOKEN_EXPIRED") || msg.contains("_UPSTREAM_ERROR")) return true
       cause = cause.cause
       depth++
     }
     return false
-  }
-
-  override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+  }`
+    );
+    out = out.replace(
+      /override fun getRetryDelayMsFor\(loadErrorInfo: LoadErrorHandlingPolicy\.LoadErrorInfo\): Long \{[\s\S]*?return minOf\(superDelay, minOf\((?:900|500)L, (?:150|120)L \* \(1 shl step\)\)\)\s*\}/,
+      `override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
     if (isAuthOrTokenExpired(loadErrorInfo.exception)) {
       return androidx.media3.common.C.TIME_UNSET
     }
@@ -1491,15 +2045,15 @@ internal class TransportFallbackLoadErrorHandlingPolicy : DefaultLoadErrorHandli
     if (superDelay == androidx.media3.common.C.TIME_UNSET) {
       return androidx.media3.common.C.TIME_UNSET
     }
-    val step = (loadErrorInfo.errorCount - 1).coerceIn(0, 3)
-    return minOf(superDelay, minOf(900L, 150L * (1 shl step)))
+    val step = (loadErrorInfo.errorCount - 1).coerceIn(0, 2)
+    return minOf(superDelay, minOf(500L, 120L * (1 shl step)))
   }`
     );
   }
-  if (!out.includes('ANIPLAY_RETRY_V5')) {
+  if (!out.includes('ANIPLAY_RETRY_V7')) {
     out = out.replace(
       'internal class TransportFallbackLoadErrorHandlingPolicy',
-      '// ANIPLAY_RETRY_V5\ninternal class TransportFallbackLoadErrorHandlingPolicy'
+      '// ANIPLAY_RETRY_V7\ninternal class TransportFallbackLoadErrorHandlingPolicy'
     );
   }
   if (!out.includes('java.net.SocketException')) {
@@ -1579,7 +2133,7 @@ import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter`
   return out;
 });
 
-patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V4', (src) => {
+patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V6', (src) => {
   let out = src;
   if (!out.includes('TrackSelectionOverride')) {
     out = out.replace(
@@ -1588,7 +2142,7 @@ patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V4', (src) => {
     );
   }
 
-  const helperCode = `  // ANIPLAY_LOCKED_RES_HEIGHT_V4: Deterministic Media3 TrackSelectionOverride + Immediate Buffer Flush
+  const helperCode = `  // ANIPLAY_LOCKED_RES_HEIGHT_V6: Deterministic Media3 TrackSelectionOverride + Trick-Play Filter + Safe Auto-Revert Flush
   private fun normalizeConsumerResHeight(width: Int, height: Int): Int {
     return when {
       width >= 3600 || height >= 2000 -> 2160
@@ -1623,6 +2177,8 @@ patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V4', (src) => {
           for (i in 0 until group.length) {
             if (!group.isTrackSupported(i)) continue
             val fmt = group.getTrackFormat(i)
+            if ((fmt.roleFlags and C.ROLE_FLAG_TRICK_PLAY) != 0) continue
+            if ((fmt.bitrate in 1 until 120_000) || (fmt.peakBitrate in 1 until 120_000)) continue
             val normH = normalizeConsumerResHeight(fmt.width, fmt.height)
             if (normH == targetH || fmt.height == targetH) {
               exactIndices.add(i)
@@ -1676,7 +2232,20 @@ patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V4', (src) => {
       if (shouldFlush) {
         try {
           val pos = player.currentPosition.coerceAtLeast(0L)
+          if (player.playbackState == Player.STATE_IDLE || player.playerError != null) {
+            player.prepare()
+          }
           player.seekTo(pos)
+          if (player.playWhenReady) player.play()
+        } catch (_: Throwable) {}
+      } else if (flushIfChanged && targetH == null && (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_BUFFERING || player.playerError != null)) {
+        try {
+          val pos = player.currentPosition.coerceAtLeast(0L)
+          if (player.playbackState == Player.STATE_IDLE || player.playerError != null) {
+            player.prepare()
+          }
+          player.seekTo(pos)
+          if (player.playWhenReady) player.play()
         } catch (_: Throwable) {}
       }
     }
@@ -1687,14 +2256,14 @@ patchFile('player/VideoPlayer.kt', 'ANIPLAY_LOCKED_RES_HEIGHT_V4', (src) => {
       val normalized = value?.takeIf { it > 0 }
       val changed = field != normalized
       field = normalized
-      applyVideoTrackSelectionParameters(flushIfChanged = changed && normalized != null)
+      applyVideoTrackSelectionParameters(flushIfChanged = changed)
     }
 
   var maxResolution: VideoSize? = null`;
 
-  if (/\/\/ ANIPLAY_LOCKED_RES_HEIGHT_V[123]/.test(out)) {
+  if (/\/\/ ANIPLAY_LOCKED_RES_HEIGHT_V[12345]/.test(out)) {
     out = out.replace(
-      /\s*\/\/ ANIPLAY_LOCKED_RES_HEIGHT_V[123][\s\S]*?(?=\r?\n\s*var keepScreenOnWhilePlaying)/,
+      /\s*\/\/ ANIPLAY_LOCKED_RES_HEIGHT_V[12345][\s\S]*?(?=\r?\n\s*var keepScreenOnWhilePlaying)/,
       '\n' + helperCode + `\n    set(value) {
       val normalized = value?.takeIf { it.width > 0 && it.height > 0 }
       if (value != null && normalized == null) {

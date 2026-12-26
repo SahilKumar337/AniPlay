@@ -33,6 +33,9 @@ const OVERRIDES_TTL_MS = 5 * 60 * 1000;
 const LS_TTL = 24 * 60 * 60 * 1000; // 24h local cache
 const UNAVAILABLE_TTL = 30 * 60 * 1000; // 30m local negative cache for unreleased streams
 const inFlightRequests = new Map();
+const inFlightCloudStreams = new Map();
+const cloudStreamMemCache = new Map();
+const CLOUD_STREAM_MEM_TTL_MS = 45_000;
 
 let _remoteOverrides = null;
 let _overridesFetchedAt = 0;
@@ -628,56 +631,52 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
     return { ...data, servers: filteredServers };
   };
 
-  // 1. Ultra-fast Edge KV Cache lookup (10-25ms)
-  try {
-    const res = await fetchWithTimeout(
-      `${SLUG_MAP_API}/stream/${anilistId}/${episode}`,
-      signal ? { signal } : {},
-      1500 // Fast 1.5s limit for edge cache
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.cached || data.sources?.length > 0 || data.servers?.length > 0)) {
-        const isStale = data.savedAt && (Math.floor(Date.now() / 1000) - Number(data.savedAt) > 1500);
-        if (!isStale) {
-          const sanitized = sanitizeEdgePayload(data, false);
+  const memKey = `${anilistId}_${episode}`;
+  const memHit = cloudStreamMemCache.get(memKey);
+  if (memHit && Date.now() - memHit.ts < CLOUD_STREAM_MEM_TTL_MS && memHit.data) {
+    return memHit.data;
+  }
+  if (!signal && inFlightCloudStreams.has(memKey)) {
+    return inFlightCloudStreams.get(memKey);
+  }
+
+  // Single round-trip straight to /resolve/:id/:ep — Worker already checks /stream-v2/ Edge Cache
+  // first in <15ms (returning cached:true on hits) and avoids wasting a 404 RTT on cold episodes.
+  const lookupPromise = (async () => {
+    try {
+      const titleParam = animeTitle ? `?title=${encodeURIComponent(animeTitle)}` : '';
+      const res = await fetchWithTimeout(
+        `${SLUG_MAP_API}/resolve/${anilistId}/${episode}${titleParam}`,
+        signal ? { signal } : {},
+        7500 // Allow slower mobile RTTs to finish cleanly on Worker before falling back to phone scrapers
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data && (data.sources?.length > 0 || data.servers?.length > 0) && !data.fallbackToClient) {
+          const sanitized = sanitizeEdgePayload(data, true);
           if (sanitized) {
-            const s0 = sanitized.servers?.[0];
-            const s0IsAniHd = s0 ? isAniHdServerEntry(s0) : false;
-            const hasWaves = (sanitized.servers || []).some(s => {
-              const u = ((s?.videoUrl || '') + ' ' + (s?.embedUrl || '') + ' ' + (s?.referer || '')).toLowerCase();
-              return u.includes('zokoanime') || u.includes('dramahot') || u.includes('drama1.cfd') || u.includes('megavid') || u.includes('savedly') || u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') || u.includes('burntburst') || s?.family === 'waves';
-            });
-            if (!s0IsAniHd || hasWaves) {
-              return sanitized;
+            if (cloudStreamMemCache.size >= 24) {
+              const oldestKey = cloudStreamMemCache.keys().next().value;
+              if (oldestKey) cloudStreamMemCache.delete(oldestKey);
             }
+            cloudStreamMemCache.set(memKey, { data: sanitized, ts: Date.now() });
+            return sanitized;
           }
-        } else {
-          console.warn(`[slugMapClient] Edge cache expired (>25m old) for ${anilistId} ep ${episode} — falling through to /resolve/`);
         }
       }
-    }
-  } catch { }
+    } catch { }
+    return null;
+  })();
 
-  // 2. Centralized Datacenter Edge Resolver (/resolve)
-  // Cloudflare Worker executes the 6-step scrape via 10Gbps fiber and decrypts the stream
-  try {
-    const titleParam = animeTitle ? `?title=${encodeURIComponent(animeTitle)}` : '';
-    const res = await fetchWithTimeout(
-      `${SLUG_MAP_API}/resolve/${anilistId}/${episode}${titleParam}`,
-      signal ? { signal } : {},
-      7500 // Allow slower mobile RTTs to finish cleanly on Worker before falling back to phone scrapers
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data && (data.sources?.length > 0 || data.servers?.length > 0) && !data.fallbackToClient) {
-        const sanitized = sanitizeEdgePayload(data, true);
-        if (sanitized) return sanitized;
+  if (!signal) {
+    inFlightCloudStreams.set(memKey, lookupPromise);
+    lookupPromise.finally(() => {
+      if (inFlightCloudStreams.get(memKey) === lookupPromise) {
+        inFlightCloudStreams.delete(memKey);
       }
-    }
-  } catch { }
-
-  return null;
+    });
+  }
+  return lookupPromise;
 }
 
 const reportedCloudSessions = new Set();
@@ -1017,6 +1016,8 @@ export async function getVerifiedEpisodeCount(anime, { airedHint = 0, forceFresh
   }
 
   const hint = Math.max(0, Number(airedHint) || 0);
+  const nextAiringAtMs = Number(anime?.nextAiringEpisode?.airingAt || 0) * 1000;
+  const nextEpExpired = Number.isFinite(nextAiringAtMs) && nextAiringAtMs > 0 && nextAiringAtMs <= Date.now();
   const lsKey = `verified_ep_count_${anilistId}`;
 
   if (!forceFresh) {
@@ -1027,13 +1028,14 @@ export async function getVerifiedEpisodeCount(anime, { airedHint = 0, forceFresh
           const parsed = JSON.parse(raw);
           if (parsed && parsed.confident && typeof parsed.count === 'number') {
             const age = Date.now() - Number(parsed.checkedAt || 0);
+            const checkedBeforeNextAir = nextEpExpired && Number(parsed.checkedAt || 0) < nextAiringAtMs;
             const fallbackTtl = anime?.status === 'FINISHED' ? 24 * 60 * 60 * 1000 : 12 * 60 * 1000;
             const ttlMs = parsed.count === 0 ? 3 * 60 * 1000 : (parsed.lagging ? 4 * 60 * 1000 : (Number(parsed.ttlMs) || fallbackTtl));
             const hintMatches = hint === 0
               || parsed.count >= hint
               || Number(parsed.airedHint || 0) >= hint
               || (Number(parsed.airedHint || 0) === 0 && age <= 2 * 60 * 1000);
-            if (age >= 0 && age <= ttlMs && hintMatches) {
+            if (!checkedBeforeNextAir && age >= 0 && age <= ttlMs && hintMatches) {
               return {
                 verifiedEpisodes: parsed.count,
                 airedHint: parsed.airedHint,
@@ -1062,32 +1064,62 @@ export async function getVerifiedEpisodeCount(anime, { airedHint = 0, forceFresh
   const promise = (async () => {
     try {
       let data = null;
+      let staleStaticFallback = null;
       if (!forceFresh) {
-        const staticEps = await fetchStaticEpisodes(anilistId).catch(() => null);
+        const staticEps = await fetchStaticEpisodes(anilistId, null, anime?.status || null).catch(() => null);
         if (staticEps && staticEps.confident && typeof staticEps.verifiedEpisodes === 'number') {
           const syncedAtMs = staticEps.syncedAt ? Date.parse(staticEps.syncedAt) : 0;
           const staticMaxAgeMs = anime?.status === 'FINISHED'
             ? 7 * 24 * 60 * 60 * 1000
             : 24 * 60 * 60 * 1000;
           const isStaticFresh = syncedAtMs > 0 && (Date.now() - syncedAtMs) < staticMaxAgeMs;
-          if (isStaticFresh) {
-            data = {
-              ...staticEps,
-              episodes: Array.isArray(staticEps.data)
-                ? staticEps.data.map((e) => Number(e?.number)).filter((n) => n > 0)
-                : (Array.isArray(staticEps.episodes) ? staticEps.episodes : null),
-              cached: true,
-              staticCatalog: true,
-            };
+          const syncedBeforeNextAir = nextEpExpired && (syncedAtMs === 0 || syncedAtMs < nextAiringAtMs);
+          const isStaticLagging = Boolean(
+            staticEps.lagging
+            || staticEps.verifiedEpisodes === 0
+            || syncedBeforeNextAir
+            || (hint > 0 && staticEps.verifiedEpisodes < hint)
+          );
+          const normalizedStatic = {
+            ...staticEps,
+            episodes: Array.isArray(staticEps.data)
+              ? staticEps.data.map((e) => Number(e?.number)).filter((n) => n > 0)
+              : (Array.isArray(staticEps.episodes) ? staticEps.episodes : null),
+            cached: true,
+            staticCatalog: true,
+          };
+          if (isStaticFresh && !isStaticLagging) {
+            data = normalizedStatic;
+          } else if (isStaticFresh) {
+            staleStaticFallback = normalizedStatic;
           }
         }
       }
       if (!data) {
         const statusQ = anime?.status ? `&status=${encodeURIComponent(anime.status)}` : '';
         const qs = `?airedHint=${hint}${statusQ}`;
-        const res = await fetchWithTimeout(`${SLUG_MAP_API}/episodes/${anilistId}${qs}`, {}, forceFresh ? 10000 : 8500);
-        if (!res.ok) return { verifiedEpisodes: null, confident: false };
-        data = await res.json();
+        try {
+          const res = await fetchWithTimeout(`${SLUG_MAP_API}/episodes/${anilistId}${qs}`, {}, forceFresh ? 10000 : 8500);
+          if (res.ok) data = await res.json();
+        } catch {
+          data = null;
+        }
+        if (!data && staleStaticFallback) {
+          return {
+            verifiedEpisodes: staleStaticFallback.verifiedEpisodes,
+            airedHint: hint || staleStaticFallback.airedHint || 0,
+            confident: true,
+            lagging: Boolean(hint > 0 && staleStaticFallback.verifiedEpisodes < hint),
+            episodes: Array.isArray(staleStaticFallback.episodes) ? staleStaticFallback.episodes : null,
+            subEpisodes: Array.isArray(staleStaticFallback.subEpisodes) ? staleStaticFallback.subEpisodes : null,
+            dubEpisodes: Array.isArray(staleStaticFallback.dubEpisodes) ? staleStaticFallback.dubEpisodes : null,
+            subMaxEp: typeof staleStaticFallback.subMaxEp === 'number' ? staleStaticFallback.subMaxEp : null,
+            dubMaxEp: typeof staleStaticFallback.dubMaxEp === 'number' ? staleStaticFallback.dubMaxEp : null,
+            checkedAt: Date.now(),
+            cached: true,
+          };
+        }
+        if (!data) return { verifiedEpisodes: null, confident: false };
       }
       if (!data || !data.confident || typeof data.verifiedEpisodes !== 'number') {
         return { verifiedEpisodes: null, confident: false };

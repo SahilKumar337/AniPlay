@@ -78,7 +78,7 @@ const SUB_OPACITIES = [
 ];
 const SKIP_SECONDS = [5, 10, 15, 30];
 const DL_QUALITIES = ['1080p', '720p', '480p', '360p'];
-const SERVERS = ['Server 1', 'Server 2'];
+const SERVERS = ['S1', 'S2', 'S3'];
 
 const resolveSubSizePx = (raw) => {
   if (typeof raw === 'number' && !Number.isNaN(raw)) {
@@ -103,7 +103,7 @@ export default function SettingsScreen() {
   const subPosition = settings.subtitlePosition || 'bottom';
   const skipSec = settings.skipTimeSec || 10;
   const dlQual = settings.downloadQuality || '720p';
-  const prefServer = settings.preferredServer || 'Server 1';
+  const prefServer = settings.preferredServer || 'S1';
 
   const [importModalVisible, setImportModalVisible] = useState(false);
   const [importDraft, setImportDraft] = useState('');

@@ -38,6 +38,9 @@ import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
+import androidx.media3.muxer.BufferInfo as Media3BufferInfo
+import androidx.media3.muxer.Mp4Muxer
+import androidx.media3.muxer.SeekableMuxerOutput
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -81,6 +84,7 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
@@ -98,12 +102,14 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -505,18 +511,29 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
   private val activeSessions = ConcurrentHashMap<String, ScrapeSession>()
   private val cancelledDownloads = ConcurrentHashMap<String, Boolean>()
   private val activeDownloadProgress = ConcurrentHashMap<String, Pair<String, Int>>()
+  private val activeDownloadStage = ConcurrentHashMap<String, String>()
   private val activeDownloadSegDirs = ConcurrentHashMap<String, File>()
+  private val lastDownloadNotifAtMs = AtomicLong(0L)
   private var lastVisibilityState = false
 
-  private fun syncDownloadForegroundNotification() {
-    val entries = activeDownloadProgress.values.toList()
+  private fun syncDownloadForegroundNotification(force: Boolean = false) {
+    val entries = activeDownloadProgress.entries.toList()
     if (entries.isEmpty()) {
+      lastDownloadNotifAtMs.set(0L)
       AniPlayDownloadService.stop(reactApplicationContext)
       return
     }
-    val topTitle = entries.firstOrNull()?.first ?: "Downloading anime"
-    val avgPct = (entries.sumOf { it.second } / entries.size.coerceAtLeast(1)).coerceIn(0, 99)
-    AniPlayDownloadService.update(reactApplicationContext, topTitle, entries.size, avgPct)
+    val topEntry = entries.first()
+    val topTitle = topEntry.value.first
+    val avgPct = (entries.sumOf { it.value.second } / entries.size.coerceAtLeast(1)).coerceIn(0, 99)
+    val now = SystemClock.elapsedRealtime()
+    val lastAt = lastDownloadNotifAtMs.get()
+    if (!force && avgPct < 90 && (now - lastAt) < 350L) {
+      return
+    }
+    lastDownloadNotifAtMs.set(now)
+    val stageText = if (entries.size == 1) activeDownloadStage[topEntry.key] else null
+    AniPlayDownloadService.update(reactApplicationContext, topTitle, entries.size, avgPct, stageText)
   }
 
   companion object {
@@ -1625,7 +1642,10 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     totalBytes: Long = 0L,
     error: String? = null,
     subtitlePathsJson: String? = null,
-    publicSubtitlePath: String? = null
+    publicSubtitlePath: String? = null,
+    statusText: String? = null,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0
   ) {
     val m = Arguments.createMap()
     m.putString("taskId", taskId)
@@ -1638,6 +1658,9 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     if (subtitlePathsJson != null) m.putString("subtitlePathsJson", subtitlePathsJson)
     if (publicSubtitlePath != null) m.putString("publicSubtitlePath", publicSubtitlePath)
     if (error != null) m.putString("error", error)
+    if (statusText != null) m.putString("statusText", statusText)
+    if (videoWidth > 0) m.putInt("videoWidth", videoWidth)
+    if (videoHeight > 0) m.putInt("videoHeight", videoHeight)
     sendEvent("downloadProgress", m)
   }
 
@@ -1825,7 +1848,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
   }
 
   private data class HlsSeg(val url: String, val keyUrl: String?, val ivHex: String?, val seq: Int)
-  private data class ParsedHlsPlaylist(val segments: List<HlsSeg>, val initMapUrl: String?)
+  private data class ParsedHlsPlaylist(val segments: List<HlsSeg>, val initMapUrl: String?, val totalDurationSec: Double = 0.0)
 
   private fun parseMediaPlaylist(playlistUrl: String, playlistText: String): ParsedHlsPlaylist {
     val segments = mutableListOf<HlsSeg>()
@@ -1833,11 +1856,16 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     var currentKeyUrl: String? = null
     var currentIvHex: String? = null
     var mediaSeq = 0
+    var totalDurationSec = 0.0
 
     for (rawLine in playlistText.lines()) {
       val line = rawLine.trim()
       if (line.isEmpty()) continue
       when {
+        line.startsWith("#EXTINF:", ignoreCase = true) -> {
+          val durStr = line.substringAfter(":").substringBefore(",").trim()
+          durStr.toDoubleOrNull()?.let { if (it > 0.0 && it < 3600.0) totalDurationSec += it }
+        }
         line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
           mediaSeq = line.substringAfter(":").trim().toIntOrNull() ?: 0
         }
@@ -1872,7 +1900,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
       }
     }
-    return ParsedHlsPlaylist(segments, initMapUrl)
+    return ParsedHlsPlaylist(segments, initMapUrl, totalDurationSec)
   }
 
   private fun pickSeparateAudioPlaylistUrl(
@@ -2032,12 +2060,12 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
 
           val finishedNow = doneCounter.incrementAndGet()
           val bytesNow = totalDownloaded.addAndGet(segSize)
-          val pct = ((finishedNow * 94) / totalAllSegments).coerceIn(1, 94)
+          val pct = ((finishedNow * 90) / totalAllSegments).coerceIn(1, 90)
           synchronized(progressLock) {
             if (pct > lastPctRef.get()) {
               lastPctRef.set(pct)
               activeDownloadProgress[taskId] = displayTitle to pct
-              if (pct % 4 == 0) syncDownloadForegroundNotification()
+              syncDownloadForegroundNotification(force = (pct >= 88))
               emitDownloadProgress(taskId, pct, "downloading", null, subFilePath, bytesNow, 0L)
             }
           }
@@ -2055,11 +2083,13 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     count: Int,
     initBytes: ByteArray?,
     outRawFile: File,
-    taskId: String
+    taskId: String,
+    onProgress: ((Int, Int) -> Unit)? = null
   ): Boolean {
-    val buf = ByteArray(65536)
+    val buf = ByteArray(512 * 1024)
     val stripTsPrefix = (initBytes == null)
-    FileOutputStream(outRawFile, false).use { fos ->
+    var lastStep = -1
+    BufferedOutputStream(FileOutputStream(outRawFile, false), 512 * 1024).use { fos ->
       if (initBytes != null) {
         fos.write(initBytes)
       }
@@ -2076,6 +2106,13 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
             while (fis.read(buf).also { n = it } != -1) {
               fos.write(buf, 0, n)
             }
+          }
+        }
+        if (onProgress != null && count > 0) {
+          val step = (((idx + 1) * 10) / count).coerceIn(0, 10)
+          if (step != lastStep) {
+            lastStep = step
+            onProgress(idx + 1, count)
           }
         }
       }
@@ -2176,7 +2213,8 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     sourceFile: File,
     isAdts: Boolean,
     spillFile: File,
-    taskId: String
+    taskId: String,
+    onProgress: ((Float) -> Unit)? = null
   ): Media3AudioSpillResult? {
     var raf: RandomAccessFile? = null
     var dos: DataOutputStream? = null
@@ -2184,7 +2222,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       val fileLen = sourceFile.length()
       if (fileLen <= 0L) return null
       raf = RandomAccessFile(sourceFile, "r")
-      val outStream = BufferedOutputStream(FileOutputStream(spillFile, false), 65536)
+      val outStream = BufferedOutputStream(FileOutputStream(spillFile, false), 256 * 1024)
       val outDos = DataOutputStream(outStream)
       dos = outDos
 
@@ -2347,10 +2385,66 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       }
       extractor.init(extOutput)
 
+      // 256KB buffered RandomAccessFile reader eliminates hundreds of thousands of tiny syscalls on large TS files
+      val readBuf = ByteArray(262144)
+      var bufFileStart = 0L
+      var bufPos = 0
+      var bufLen = 0
+      var logicalPos = 0L
+      var lastReportedPct = -5
+
+      fun reportReadProgress() {
+        if (onProgress != null && fileLen > 0L) {
+          val p = ((logicalPos * 100L) / fileLen).toInt().coerceIn(0, 100)
+          if (p >= lastReportedPct + 5) {
+            lastReportedPct = p
+            onProgress(p / 100f)
+          }
+        }
+      }
+
+      fun bufferedSeek(pos: Long) {
+        val clamped = pos.coerceIn(0L, fileLen)
+        if (clamped >= bufFileStart && clamped < bufFileStart + bufLen) {
+          bufPos = (clamped - bufFileStart).toInt()
+          logicalPos = clamped
+        } else {
+          raf.seek(clamped)
+          bufFileStart = clamped
+          bufPos = 0
+          bufLen = 0
+          logicalPos = clamped
+        }
+      }
+
       val reader = object : DataReader {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-          val n = raf.read(buffer, offset, length)
-          return if (n < 0) C.RESULT_END_OF_INPUT else n
+          if (length <= 0) return 0
+          if (bufPos >= bufLen) {
+            if (length >= readBuf.size) {
+              raf.seek(logicalPos)
+              val n = raf.read(buffer, offset, length)
+              if (n < 0) return C.RESULT_END_OF_INPUT
+              logicalPos += n
+              bufFileStart = logicalPos
+              bufPos = 0
+              bufLen = 0
+              reportReadProgress()
+              return n
+            }
+            bufFileStart = logicalPos
+            raf.seek(logicalPos)
+            val n = raf.read(readBuf, 0, readBuf.size)
+            if (n <= 0) return C.RESULT_END_OF_INPUT
+            bufPos = 0
+            bufLen = n
+          }
+          val toCopy = minOf(bufLen - bufPos, length)
+          System.arraycopy(readBuf, bufPos, buffer, offset, toCopy)
+          bufPos += toCopy
+          logicalPos += toCopy
+          reportReadProgress()
+          return toCopy
         }
       }
 
@@ -2368,7 +2462,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
         if (res == Extractor.RESULT_END_OF_INPUT) break
         if (res == Extractor.RESULT_SEEK) {
-          raf.seek(posHolder.position)
+          bufferedSeek(posHolder.position)
           input = DefaultExtractorInput(reader, posHolder.position, fileLen)
         }
       }
@@ -2395,8 +2489,12 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
   private fun remuxTracksToMp4(
     vidRawFile: File,
     audRawFile: File?,
-    outMp4File: File,
-    taskId: String
+    outMp4File: File?,
+    taskId: String,
+    outFd: FileDescriptor? = null,
+    expectedDurationUs: Long = 0L,
+    onAudioProgress: ((Float) -> Unit)? = null,
+    onProgress: ((Float) -> Unit)? = null
   ): Boolean {
     var vidExt: MediaExtractor? = null
     var audExt: MediaExtractor? = null
@@ -2411,6 +2509,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       var srcVidTrack = -1
       var srcEmbAudTrack = -1
       var maxInputSize = 4 * 1024 * 1024
+      var vidDurationUs = expectedDurationUs
 
       for (i in 0 until vidExt.trackCount) {
         val fmt = vidExt.getTrackFormat(i)
@@ -2420,6 +2519,10 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
         if (srcVidTrack < 0 && mime.startsWith("video/", ignoreCase = true)) {
           srcVidTrack = i
+          if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+            val d = fmt.getLong(MediaFormat.KEY_DURATION)
+            if (d > 0L) vidDurationUs = d
+          }
         } else if (audRawFile == null && srcEmbAudTrack < 0 && mime.startsWith("audio/", ignoreCase = true)) {
           srcEmbAudTrack = i
         }
@@ -2432,13 +2535,14 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       val audContainer = detectContainerType(audSourceFile)
       var m3Audio: Media3AudioSpillResult? = null
       if (audContainer == "ts" || audContainer == "adts") {
-        val candidateSpill = File(outMp4File.parentFile ?: vidRawFile.parentFile, "$taskId.aud_m3.spill")
+        val candidateSpill = File(outMp4File?.parentFile ?: vidRawFile.parentFile, "$taskId.aud_m3.spill")
         m3SpillFile = candidateSpill
         m3Audio = extractAudioSpillWithMedia3(
           audSourceFile,
           isAdts = (audContainer == "adts"),
           spillFile = candidateSpill,
-          taskId = taskId
+          taskId = taskId,
+          onProgress = onAudioProgress
         )
       }
 
@@ -2464,8 +2568,18 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
       }
 
-      if (outMp4File.exists()) outMp4File.delete()
-      muxer = MediaMuxer(outMp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+      if (outFd != null) {
+        muxer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          MediaMuxer(outFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        } else {
+          return false
+        }
+      } else if (outMp4File != null) {
+        if (outMp4File.exists()) outMp4File.delete()
+        muxer = MediaMuxer(outMp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+      } else {
+        return false
+      }
 
       val muxVidTrack = muxer.addTrack(vidExt.getTrackFormat(srcVidTrack))
       vidExt.selectTrack(srcVidTrack)
@@ -2545,8 +2659,19 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
       }
 
+      var lastMuxProgStep = -5
+      fun reportMuxProgress(ptsUs: Long) {
+        if (onProgress != null && vidDurationUs > 0L) {
+          val step = ((ptsUs * 100L) / vidDurationUs).toInt().coerceIn(0, 100)
+          if (step >= lastMuxProgStep + 5) {
+            lastMuxProgStep = step
+            onProgress(step / 100f)
+          }
+        }
+      }
+
       if (m3Audio != null && muxAudTrack >= 0) {
-        audDis = DataInputStream(BufferedInputStream(FileInputStream(m3Audio.spillFile), 65536))
+        audDis = DataInputStream(BufferedInputStream(FileInputStream(m3Audio.spillFile), 256 * 1024))
         val firstVidExtPts = vidExt.sampleTime
         val audAlignDeltaUs = if (audRawFile == null && m3Audio.firstTsVideoPtsUs >= 0L && firstVidExtPts >= 0L) {
           firstVidExtPts - m3Audio.firstTsVideoPtsUs
@@ -2624,6 +2749,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
               } else 0
               muxer.writeSampleData(muxVidTrack, buf, info)
               wroteSamples = true
+              reportMuxProgress(info.presentationTimeUs)
             }
             vidExt.advance()
           }
@@ -2688,6 +2814,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
               } else 0
               muxer.writeSampleData(muxVidTrack, buf, info)
               wroteSamples = true
+              reportMuxProgress(info.presentationTimeUs)
             }
             vidExt.advance()
           }
@@ -2709,6 +2836,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
             } else 0
             muxer.writeSampleData(muxVidTrack, buf, info)
             wroteSamples = true
+            reportMuxProgress(info.presentationTimeUs)
           }
           vidExt.advance()
         }
@@ -2717,7 +2845,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       if (!wroteSamples) return false
       muxer.stop()
       muxerStarted = false
-      return outMp4File.exists() && outMp4File.length() > 1024L
+      return if (outFd != null) true else (outMp4File != null && outMp4File.exists() && outMp4File.length() > 1024L)
     } catch (_: Throwable) {
       return false
     } finally {
@@ -2727,6 +2855,518 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       try { muxer?.release() } catch (_: Throwable) {}
       try { vidExt?.release() } catch (_: Throwable) {}
       try { audExt?.release() } catch (_: Throwable) {}
+    }
+  }
+
+  /**
+   * 2MB write-buffered SeekableMuxerOutput so Media3 Mp4Muxer coalesces ~100,000 tiny audio/video
+   * frame writes into ~312 large sequential writes (critical for Android 11+ MediaStore FUSE speed!).
+   */
+  private class BufferedSeekableMuxerOutput(
+    private val channel: FileChannel,
+    private val closeChannel: Boolean,
+    bufferBytes: Int = 2 * 1024 * 1024
+  ) : SeekableMuxerOutput {
+    private val buf = ByteArray(bufferBytes)
+    private var bufStart = 0L
+    private var bufLen = 0
+    private var logicalPos = 0L
+    private var open = true
+
+    private fun flush() {
+      if (bufLen <= 0) return
+      channel.position(bufStart)
+      val bb = ByteBuffer.wrap(buf, 0, bufLen)
+      while (bb.hasRemaining()) {
+        channel.write(bb)
+      }
+      bufLen = 0
+    }
+
+    override fun getPosition(): Long = logicalPos
+
+    override fun getSize(): Long {
+      flush()
+      return channel.size()
+    }
+
+    override fun setPosition(position: Long) {
+      if (bufLen > 0 && position == logicalPos) return
+      flush()
+      logicalPos = position
+      bufStart = position
+      channel.position(position)
+    }
+
+    override fun truncate(size: Long) {
+      flush()
+      channel.truncate(size)
+      if (logicalPos > size) logicalPos = size
+      bufStart = logicalPos
+    }
+
+    override fun write(src: ByteBuffer): Int {
+      val total = src.remaining()
+      if (total == 0) return 0
+      if (bufLen > 0 && logicalPos != bufStart + bufLen) {
+        flush()
+      }
+      if (bufLen == 0) bufStart = logicalPos
+      if (total >= buf.size) {
+        flush()
+        channel.position(logicalPos)
+        while (src.hasRemaining()) {
+          channel.write(src)
+        }
+        logicalPos += total
+        bufStart = logicalPos
+        return total
+      }
+      while (src.hasRemaining()) {
+        if (bufLen == buf.size) {
+          flush()
+          bufStart = logicalPos
+        }
+        val n = minOf(src.remaining(), buf.size - bufLen)
+        src.get(buf, bufLen, n)
+        bufLen += n
+        logicalPos += n
+      }
+      return total
+    }
+
+    override fun isOpen(): Boolean = open
+
+    override fun close() {
+      if (!open) return
+      open = false
+      try {
+        flush()
+      } finally {
+        if (closeChannel) {
+          try { channel.close() } catch (_: Throwable) {}
+        }
+      }
+    }
+  }
+
+  /**
+   * Single-pass zero-temp TS -> MP4 remuxer streaming directly from downloaded HLS segment files
+   * via Media3 TsExtractor -> Media3 Mp4Muxer (in-process, no vid_raw.bin, no audio spill file,
+   * no remote media.extractor Binder IPC, and 2MB buffered writes to eliminate FUSE thrashing).
+   */
+  @OptIn(UnstableApi::class)
+  private fun remuxTsSegmentsDirectWithMedia3(
+    segDir: File,
+    prefix: String,
+    segCount: Int,
+    outFd: FileDescriptor?,
+    outMp4File: File?,
+    taskId: String,
+    outVideoDims: IntArray? = null,
+    onProgress: ((Float) -> Unit)? = null
+  ): Boolean {
+    if (segCount <= 0) return false
+    var curSegRaf: RandomAccessFile? = null
+    var muxer: Mp4Muxer? = null
+    var seekableOut: BufferedSeekableMuxerOutput? = null
+    var backingRaf: RandomAccessFile? = null
+    var muxerClosed = false
+
+    try {
+      // Pre-scan first 512 bytes of each segment to compute exact spoofed-header strip offsets
+      val segFiles = Array(segCount) { idx -> File(segDir, String.format("%s_seg_%05d.bin", prefix, idx)) }
+      val stripOffsets = IntArray(segCount)
+      val cumOffsets = LongArray(segCount + 1)
+      val probeBuf = ByteArray(512)
+
+      for (idx in 0 until segCount) {
+        if (cancelledDownloads[taskId] == true) return false
+        val f = segFiles[idx]
+        if (!f.exists() || f.length() <= 0L) return false
+        val fLen = f.length()
+        val toRead = minOf(fLen, 512L).toInt()
+        val readN = FileInputStream(f).use { it.read(probeBuf, 0, toRead) }
+        if (readN <= 0) return false
+        var off = 0
+        if (probeBuf[0] != 0x47.toByte()) {
+          if (readN >= 8) {
+            val box = String(probeBuf, 4, 4, Charsets.US_ASCII)
+            if (box == "moof" || box == "styp" || box == "sidx" || box == "ftyp" || box == "mdat") {
+              return false // fMP4 segment — use legacy fallback path
+            }
+          }
+          var found = -1
+          val limit = minOf(readN - 189, 512)
+          for (i in 1 until limit) {
+            if (probeBuf[i] == 0x47.toByte() && probeBuf[i + 188] == 0x47.toByte()) {
+              found = i
+              break
+            }
+          }
+          if (found < 0) return false
+          off = found
+        }
+        stripOffsets[idx] = off
+        cumOffsets[idx + 1] = cumOffsets[idx] + (fLen - off)
+      }
+      val totalLen = cumOffsets[segCount]
+      if (totalLen <= 1024L) return false
+
+      val outChannel: FileChannel = if (outFd != null) {
+        FileOutputStream(outFd).channel
+      } else if (outMp4File != null) {
+        if (outMp4File.exists()) outMp4File.delete()
+        backingRaf = RandomAccessFile(outMp4File, "rw")
+        backingRaf.channel
+      } else {
+        return false
+      }
+
+      seekableOut = BufferedSeekableMuxerOutput(outChannel, closeChannel = (outFd == null))
+      val m = Mp4Muxer.Builder(seekableOut)
+        .setAttemptStreamableOutputEnabled(false)
+        .setSampleBatchingEnabled(true)
+        .setSampleCopyingEnabled(true)
+        .build()
+      muxer = m
+
+      var basePtsUs: Long? = null
+      var vidOffsetUs = 0L
+      var audOffsetUs = 0L
+      var maxVidPtsUs = -1L
+      var lastAudPtsUs = -1L
+      var vidTrackId = -1
+      var audTrackId = -1
+      var vidSampleCount = 0
+      var audSampleCount = 0
+      var audioTrackSeen = false
+      var fatalMuxErr: Throwable? = null
+
+      fun normalizeVideoPts(rawPts: Long): Long {
+        val base = basePtsUs ?: (if (rawPts > 2_000_000L) rawPts else 0L).also { basePtsUs = it }
+        var shifted = (rawPts - base) + vidOffsetUs
+        if (maxVidPtsUs >= 0L && shifted < maxVidPtsUs - 2_000_000L) {
+          vidOffsetUs += (maxVidPtsUs + 33_333L) - shifted
+          shifted = (rawPts - base) + vidOffsetUs
+        }
+        if (shifted < 0L) shifted = 0L
+        if (shifted > maxVidPtsUs) maxVidPtsUs = shifted
+        return shifted
+      }
+
+      fun normalizeAudioPts(rawPts: Long): Long {
+        val base = basePtsUs ?: (if (rawPts > 2_000_000L) rawPts else 0L).also { basePtsUs = it }
+        var shifted = (rawPts - base) + audOffsetUs
+        if (lastAudPtsUs >= 0L && shifted < lastAudPtsUs - 2_000_000L) {
+          audOffsetUs += (lastAudPtsUs + 21_333L) - shifted
+          shifted = (rawPts - base) + audOffsetUs
+        }
+        if (shifted < 0L) shifted = 0L
+        if (lastAudPtsUs >= 0L && shifted <= lastAudPtsUs) {
+          shifted = lastAudPtsUs + 1_000L
+        }
+        lastAudPtsUs = shifted
+        return shifted
+      }
+
+      fun makeMuxTrackOutput(isVideo: Boolean): TrackOutput = object : TrackOutput {
+        private var accBuf = ByteArray(if (isVideo) 262144 else 32768)
+        private var accLen = 0
+
+        private fun ensureCap(extra: Int) {
+          val needed = accLen + extra
+          if (needed <= accBuf.size) return
+          var cap = accBuf.size * 2
+          while (cap < needed) cap *= 2
+          accBuf = accBuf.copyOf(cap)
+        }
+
+        override fun format(format: Media3Format) {
+          if (fatalMuxErr != null) return
+          try {
+            if (isVideo) {
+              if (vidTrackId >= 0) return
+              val mime = format.sampleMimeType ?: return
+              if (!Mp4Muxer.SUPPORTED_VIDEO_SAMPLE_MIME_TYPES.contains(mime)) {
+                fatalMuxErr = IllegalArgumentException("Unsupported video mime: $mime")
+                return
+              }
+              vidTrackId = m.addTrack(format)
+              if (outVideoDims != null && outVideoDims.size >= 2) {
+                if (format.width > 0) outVideoDims[0] = format.width
+                if (format.height > 0) outVideoDims[1] = format.height
+              }
+            } else {
+              if (audTrackId >= 0) return
+              audioTrackSeen = true
+              val mime = format.sampleMimeType ?: "audio/mp4a-latm"
+              if (!Mp4Muxer.SUPPORTED_AUDIO_SAMPLE_MIME_TYPES.contains(mime)) return
+              val finalFmt = if (mime.equals("audio/mp4a-latm", ignoreCase = true) && format.initializationData.isEmpty()) {
+                val sr = if (format.sampleRate > 0) format.sampleRate else 48000
+                val ch = if (format.channelCount > 0) format.channelCount else 2
+                format.buildUpon().setInitializationData(listOf(synthesizeAacCsd0(sr, ch, 2))).build()
+              } else {
+                format
+              }
+              audTrackId = m.addTrack(finalFmt)
+            }
+          } catch (t: Throwable) {
+            fatalMuxErr = t
+          }
+        }
+
+        override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+          if (length <= 0) return 0
+          ensureCap(length)
+          val n = input.read(accBuf, accLen, length)
+          if (n == C.RESULT_END_OF_INPUT) {
+            if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+            throw EOFException()
+          }
+          if (n > 0) accLen += n
+          return n
+        }
+
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+          if (length <= 0) return
+          ensureCap(length)
+          data.readBytes(accBuf, accLen, length)
+          accLen += length
+        }
+
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+          val sampleEnd = accLen - offset
+          val sampleStart = sampleEnd - size
+          if (fatalMuxErr == null && sampleStart >= 0 && sampleEnd <= accLen && size > 0 && timeUs != C.TIME_UNSET) {
+            val tid = if (isVideo) vidTrackId else audTrackId
+            if (tid >= 0) {
+              try {
+                val ptsUs = if (isVideo) normalizeVideoPts(timeUs) else normalizeAudioPts(timeUs)
+                val m3Flags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) C.BUFFER_FLAG_KEY_FRAME else 0
+                val bb = ByteBuffer.wrap(accBuf, sampleStart, size)
+                m.writeSampleData(tid, bb, Media3BufferInfo(ptsUs, size, m3Flags))
+                if (isVideo) vidSampleCount++ else audSampleCount++
+              } catch (t: Throwable) {
+                fatalMuxErr = t
+              }
+            }
+          }
+          val keepTail = (accLen - sampleEnd).coerceAtLeast(0)
+          if (keepTail > 0 && sampleEnd > 0) {
+            System.arraycopy(accBuf, sampleEnd, accBuf, 0, keepTail)
+          }
+          accLen = keepTail
+        }
+      }
+
+      val skipScratch = ByteArray(16384)
+      val noopOutput = object : TrackOutput {
+        override fun format(format: Media3Format) {}
+        override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+          var rem = length
+          var totalRead = 0
+          while (rem > 0) {
+            val n = input.read(skipScratch, 0, minOf(rem, skipScratch.size))
+            if (n == C.RESULT_END_OF_INPUT) {
+              if (totalRead > 0) return totalRead
+              if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+              throw EOFException()
+            }
+            if (n <= 0) break
+            totalRead += n
+            rem -= n
+          }
+          return totalRead
+        }
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+          data.skipBytes(length)
+        }
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {}
+      }
+
+      val vidOut = makeMuxTrackOutput(isVideo = true)
+      val audOut = makeMuxTrackOutput(isVideo = false)
+      var vidAssigned = false
+      var audAssigned = false
+      val extOutput = object : ExtractorOutput {
+        override fun track(id: Int, type: Int): TrackOutput {
+          if (type == C.TRACK_TYPE_VIDEO && !vidAssigned) {
+            vidAssigned = true
+            return vidOut
+          }
+          if (type == C.TRACK_TYPE_AUDIO && !audAssigned) {
+            audAssigned = true
+            return audOut
+          }
+          return noopOutput
+        }
+        override fun endTracks() {}
+        override fun seekMap(seekMap: SeekMap) {}
+      }
+
+      val extractor = TsExtractor(
+        TsExtractor.MODE_HLS,
+        0,
+        SubtitleParser.Factory.UNSUPPORTED,
+        TimestampAdjuster(0L),
+        DefaultTsPayloadReaderFactory(),
+        TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES
+      )
+      extractor.init(extOutput)
+
+      // Virtual buffered sequential reader across all .bin segment files
+      val readBuf = ByteArray(512 * 1024)
+      var bufPos = 0
+      var bufLen = 0
+      var logicalPos = 0L
+      var curSegIdx = -1
+      var lastProgStep = -2
+
+      fun reportProg() {
+        if (onProgress != null && totalLen > 0L) {
+          val p = ((logicalPos * 100L) / totalLen).toInt().coerceIn(0, 100)
+          if (p >= lastProgStep + 2) {
+            lastProgStep = p
+            onProgress(p / 100f)
+          }
+        }
+      }
+
+      fun findSegForPos(pos: Long): Int {
+        var lo = 0
+        var hi = segCount - 1
+        while (lo <= hi) {
+          val mid = (lo + hi) ushr 1
+          if (pos < cumOffsets[mid]) hi = mid - 1
+          else if (pos >= cumOffsets[mid + 1]) lo = mid + 1
+          else return mid
+        }
+        return segCount
+      }
+
+      fun seekVirtual(pos: Long) {
+        val clamped = pos.coerceIn(0L, totalLen)
+        val delta = clamped - logicalPos
+        val candidateBufPos = bufPos + delta
+        if (candidateBufPos >= 0L && candidateBufPos < bufLen.toLong()) {
+          bufPos = candidateBufPos.toInt()
+          logicalPos = clamped
+          return
+        }
+        bufPos = 0
+        bufLen = 0
+        logicalPos = clamped
+        val targetSeg = findSegForPos(clamped)
+        if (targetSeg >= segCount) {
+          try { curSegRaf?.close() } catch (_: Throwable) {}
+          curSegRaf = null
+          curSegIdx = segCount
+          return
+        }
+        if (targetSeg != curSegIdx || curSegRaf == null) {
+          try { curSegRaf?.close() } catch (_: Throwable) {}
+          curSegRaf = RandomAccessFile(segFiles[targetSeg], "r")
+          curSegIdx = targetSeg
+        }
+        val insideOffset = stripOffsets[targetSeg] + (clamped - cumOffsets[targetSeg])
+        curSegRaf!!.seek(insideOffset)
+      }
+
+      fun refillBuf(): Boolean {
+        val fillBase = logicalPos
+        val targetSeg = findSegForPos(fillBase)
+        if (targetSeg >= segCount) return false
+        if (targetSeg != curSegIdx || curSegRaf == null) {
+          try { curSegRaf?.close() } catch (_: Throwable) {}
+          curSegRaf = RandomAccessFile(segFiles[targetSeg], "r")
+          curSegIdx = targetSeg
+          curSegRaf!!.seek(stripOffsets[targetSeg] + (fillBase - cumOffsets[targetSeg]))
+        }
+        var filled = 0
+        while (filled < readBuf.size && curSegIdx < segCount) {
+          val segEnd = cumOffsets[curSegIdx + 1]
+          val availInSeg = segEnd - (fillBase + filled)
+          if (availInSeg <= 0L) {
+            curSegIdx++
+            try { curSegRaf?.close() } catch (_: Throwable) {}
+            curSegRaf = null
+            if (curSegIdx < segCount) {
+              curSegRaf = RandomAccessFile(segFiles[curSegIdx], "r")
+              curSegRaf!!.seek(stripOffsets[curSegIdx].toLong())
+            }
+            continue
+          }
+          val want = minOf((readBuf.size - filled).toLong(), availInSeg).toInt()
+          val n = curSegRaf!!.read(readBuf, filled, want)
+          if (n <= 0) {
+            curSegIdx++
+            try { curSegRaf?.close() } catch (_: Throwable) {}
+            curSegRaf = null
+            if (curSegIdx < segCount) {
+              curSegRaf = RandomAccessFile(segFiles[curSegIdx], "r")
+              curSegRaf!!.seek(stripOffsets[curSegIdx].toLong())
+            }
+            continue
+          }
+          filled += n
+        }
+        if (filled <= 0) return false
+        bufPos = 0
+        bufLen = filled
+        return true
+      }
+
+      val reader = object : DataReader {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+          if (length <= 0) return 0
+          if (bufPos >= bufLen) {
+            if (!refillBuf()) return C.RESULT_END_OF_INPUT
+          }
+          val toCopy = minOf(bufLen - bufPos, length)
+          System.arraycopy(readBuf, bufPos, buffer, offset, toCopy)
+          bufPos += toCopy
+          logicalPos += toCopy
+          reportProg()
+          return toCopy
+        }
+      }
+
+      val posHolder = PositionHolder()
+      var input = DefaultExtractorInput(reader, 0L, totalLen)
+      while (true) {
+        if (cancelledDownloads[taskId] == true || fatalMuxErr != null) {
+          extractor.release()
+          return false
+        }
+        val res = try {
+          extractor.read(input, posHolder)
+        } catch (_: EOFException) {
+          Extractor.RESULT_END_OF_INPUT
+        }
+        if (res == Extractor.RESULT_END_OF_INPUT) break
+        if (res == Extractor.RESULT_SEEK) {
+          seekVirtual(posHolder.position)
+          input = DefaultExtractorInput(reader, posHolder.position, totalLen)
+        }
+      }
+      extractor.release()
+
+      if (fatalMuxErr != null || vidSampleCount <= 0 || (audioTrackSeen && audSampleCount <= 0)) {
+        return false
+      }
+      m.close()
+      muxerClosed = true
+      return if (outFd != null) true else (outMp4File != null && outMp4File.exists() && outMp4File.length() > 1024L)
+    } catch (_: Throwable) {
+      return false
+    } finally {
+      try { curSegRaf?.close() } catch (_: Throwable) {}
+      if (!muxerClosed) {
+        try { muxer?.close() } catch (_: Throwable) {}
+      }
+      try { seekableOut?.close() } catch (_: Throwable) {}
+      try { backingRaf?.close() } catch (_: Throwable) {}
     }
   }
 
@@ -2839,10 +3479,12 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     ext: String,
     mimeType: String,
     displayTitle: String,
-    taskId: String
+    taskId: String,
+    onCopyProgress: ((Float) -> Unit)? = null
   ): String {
     val dir = getAppDownloadsDir()
     val fallbackFile = File(dir, "$safeBase.$ext")
+    val srcTotalBytes = sourceFile.length().coerceAtLeast(1L)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       val resolver = reactApplicationContext.contentResolver
@@ -2879,7 +3521,9 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         if (insertedUri != null) {
           resolver.openOutputStream(insertedUri, "w")?.use { outStream ->
             FileInputStream(sourceFile).use { ins ->
-              val copyBuf = ByteArray(65536)
+              val copyBuf = ByteArray(512 * 1024)
+              var copied = 0L
+              var lastPct = -5
               var readN: Int
               while (ins.read(copyBuf).also { readN = it } != -1) {
                 if (cancelledDownloads[taskId] == true) {
@@ -2887,6 +3531,14 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
                   return ""
                 }
                 outStream.write(copyBuf, 0, readN)
+                copied += readN
+                if (onCopyProgress != null) {
+                  val p = ((copied * 100L) / srcTotalBytes).toInt().coerceIn(0, 100)
+                  if (p >= lastPct + 10) {
+                    lastPct = p
+                    onCopyProgress(p / 100f)
+                  }
+                }
               }
             }
           }
@@ -2940,7 +3592,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         if (insertedVidUri != null) {
           resolver.openOutputStream(insertedVidUri, "w")?.use { outStream ->
             FileInputStream(sourceFile).use { ins ->
-              val copyBuf = ByteArray(65536)
+              val copyBuf = ByteArray(512 * 1024)
               var readN: Int
               while (ins.read(copyBuf).also { readN = it } != -1) {
                 if (cancelledDownloads[taskId] == true) {
@@ -2970,7 +3622,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
           if (pubFile.exists()) pubFile.delete()
           FileInputStream(sourceFile).use { ins ->
             FileOutputStream(pubFile, false).use { fos ->
-              val copyBuf = ByteArray(65536)
+              val copyBuf = ByteArray(512 * 1024)
               var readN: Int
               while (ins.read(copyBuf).also { readN = it } != -1) {
                 if (cancelledDownloads[taskId] == true) {
@@ -3034,7 +3686,8 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
       var subtitlePathsJsonStr: String? = null
       activeDownloadSegDirs[taskId] = segDir
       activeDownloadProgress[taskId] = displayTitle to 0
-      syncDownloadForegroundNotification()
+      activeDownloadStage.remove(taskId)
+      syncDownloadForegroundNotification(force = true)
 
       try {
         emitDownloadProgress(taskId, 0, "downloading")
@@ -3137,7 +3790,7 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
                   if (pct != lastPct) {
                     lastPct = pct
                     activeDownloadProgress[taskId] = displayTitle to pct
-                    if (pct % 4 == 0) syncDownloadForegroundNotification()
+                    syncDownloadForegroundNotification(force = (pct >= 90))
                     emitDownloadProgress(taskId, pct, "downloading", null, subFilePath, downloaded, total, null, subtitlePathsJsonStr)
                   }
                 }
@@ -3147,7 +3800,17 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
             if (stageMp4.exists()) stageMp4.delete()
             partFile.renameTo(stageMp4)
             val finalSize = stageMp4.length()
-            val publishedPath = publishVideoToGallery(stageMp4, safeBase, "mp4", "video/mp4", displayTitle, taskId)
+            activeDownloadProgress[taskId] = displayTitle to 97
+            activeDownloadStage[taskId] = "Saving video..."
+            syncDownloadForegroundNotification(force = true)
+            emitDownloadProgress(taskId, 97, "downloading", null, subFilePath, finalSize, finalSize, null, subtitlePathsJsonStr, null, "Saving video...")
+            val publishedPath = publishVideoToGallery(stageMp4, safeBase, "mp4", "video/mp4", displayTitle, taskId) { frac ->
+              val p = (97 + (frac * 2f).toInt()).coerceIn(97, 99)
+              activeDownloadProgress[taskId] = displayTitle to p
+              activeDownloadStage[taskId] = "Saving video..."
+              syncDownloadForegroundNotification(force = true)
+              emitDownloadProgress(taskId, p, "downloading", null, subFilePath, finalSize, finalSize, null, subtitlePathsJsonStr, null, "Saving video...")
+            }
             if (cancelledDownloads[taskId] == true || publishedPath.isBlank()) {
               emitDownloadProgress(taskId, 0, "cancelled")
               return@execute
@@ -3300,34 +3963,176 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
           return@execute
         }
 
-        activeDownloadProgress[taskId] = displayTitle to 96
-        emitDownloadProgress(taskId, 96, "downloading", null, subFilePath, totalDownloaded.get(), 0L, null, subtitlePathsJsonStr)
-
-        val vidRawFile = File(segDir, "vid_raw.bin")
-        if (!assembleSegmentsToRawFile(segDir, "vid", parsedVideo.segments.size, vidInitBytes, vidRawFile, taskId)) {
-          partFile.delete()
-          segDir.deleteRecursively()
-          emitDownloadProgress(taskId, 0, "cancelled")
-          return@execute
+        var lastStagePct = -1
+        fun emitStage(pct: Int, stageLabel: String, bytesNow: Long = totalDownloaded.get()) {
+          val clamped = pct.coerceIn(0, 99)
+          if (clamped == lastStagePct && activeDownloadStage[taskId] == stageLabel) return
+          lastStagePct = clamped
+          activeDownloadProgress[taskId] = displayTitle to clamped
+          activeDownloadStage[taskId] = stageLabel
+          syncDownloadForegroundNotification(force = true)
+          emitDownloadProgress(taskId, clamped, "downloading", null, subFilePath, bytesNow, 0L, null, subtitlePathsJsonStr, null, stageLabel)
         }
 
-        var audRawFile: File? = null
-        if (parsedAudio != null) {
-          val candidateAudRaw = File(segDir, "aud_raw.bin")
-          if (!assembleSegmentsToRawFile(segDir, "aud", parsedAudio.segments.size, audInitBytes, candidateAudRaw, taskId)) {
+        var directMediaStoreUri: String? = null
+        var directMediaStoreSize = 0L
+        var remuxOk = false
+        val detectedVideoDims = IntArray(2)
+        val stageMp4File = File(dir, "$safeBase.mux.mp4")
+
+        // Ultra-fast single-pass TS -> MP4 (no vid_raw.bin, no audio spill, no MediaExtractor Binder IPC,
+        // 2MB buffered writes directly into Download/AniPlay/*.mp4 on Android 10+!)
+        if (parsedVideo.initMapUrl == null && parsedAudio == null && cancelledDownloads[taskId] != true) {
+          emitStage(90, "Saving video...")
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = reactApplicationContext.contentResolver
+            val relDlPath = "${Environment.DIRECTORY_DOWNLOADS}/AniPlay"
+            val fileNameWithExt = "$safeBase.mp4"
+            try {
+              resolver.delete(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(fileNameWithExt, "$relDlPath/")
+              )
+            } catch (_: Throwable) {}
+            try {
+              resolver.delete(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(fileNameWithExt, "${Environment.DIRECTORY_MOVIES}/AniPlay/")
+              )
+            } catch (_: Throwable) {}
+
+            var insertedUri: Uri? = null
+            try {
+              val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileNameWithExt)
+                put(MediaStore.MediaColumns.TITLE, displayTitle)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDlPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+              }
+              insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+              if (insertedUri != null) {
+                var writtenBytes = 0L
+                val fdOk = resolver.openFileDescriptor(insertedUri, "rw")?.use { pfd ->
+                  val ok = remuxTsSegmentsDirectWithMedia3(
+                    segDir, "vid", parsedVideo.segments.size, pfd.fileDescriptor, null, taskId, detectedVideoDims
+                  ) { frac ->
+                    emitStage(90 + (frac * 9f).toInt().coerceIn(0, 9), "Saving video...")
+                  }
+                  if (ok) writtenBytes = pfd.statSize
+                  ok
+                } ?: false
+
+                if (fdOk && cancelledDownloads[taskId] != true) {
+                  values.clear()
+                  values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                  resolver.update(insertedUri, values, null, null)
+                  if (writtenBytes <= 1024L) {
+                    try {
+                      resolver.query(insertedUri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                          val sIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                          if (sIdx >= 0) writtenBytes = c.getLong(sIdx)
+                        }
+                      }
+                    } catch (_: Throwable) {}
+                  }
+                  if (writtenBytes > 1024L) {
+                    var scanPath: String? = null
+                    try {
+                      resolver.query(insertedUri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                          val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                          if (idx >= 0) scanPath = c.getString(idx)
+                        }
+                      }
+                    } catch (_: Throwable) {}
+                    if (scanPath.isNullOrBlank()) {
+                      val pubDir = getPublicDownloadsDir()
+                      if (pubDir != null) scanPath = File(pubDir, fileNameWithExt).absolutePath
+                    }
+                    if (!scanPath.isNullOrBlank()) {
+                      MediaScannerConnection.scanFile(
+                        reactApplicationContext,
+                        arrayOf(scanPath),
+                        arrayOf("video/mp4"),
+                        null
+                      )
+                    }
+                    remuxOk = true
+                    directMediaStoreUri = insertedUri.toString()
+                    directMediaStoreSize = writtenBytes
+                  } else {
+                    try { resolver.delete(insertedUri, null, null) } catch (_: Throwable) {}
+                  }
+                } else {
+                  try { resolver.delete(insertedUri, null, null) } catch (_: Throwable) {}
+                }
+              }
+            } catch (_: Throwable) {
+              if (insertedUri != null) {
+                try { resolver.delete(insertedUri, null, null) } catch (_: Throwable) {}
+              }
+            }
+          }
+
+          if (!remuxOk && cancelledDownloads[taskId] != true) {
+            remuxOk = remuxTsSegmentsDirectWithMedia3(
+              segDir, "vid", parsedVideo.segments.size, null, stageMp4File, taskId, detectedVideoDims
+            ) { frac ->
+              emitStage(90 + (frac * 8f).toInt().coerceIn(0, 8), "Saving video...")
+            }
+          }
+        }
+
+        // Fallback path for fMP4 (initMapUrl != null), separate audio playlists, or exotic TS streams.
+        // Always mux to app-private ext4/f2fs first (NEVER MediaMuxer straight onto FUSE MediaStore FD!).
+        var vidRawFile: File? = null
+        if (!remuxOk && cancelledDownloads[taskId] != true) {
+          emitStage(90, "Merging segments...")
+          val candidateVidRaw = File(segDir, "vid_raw.bin")
+          if (!assembleSegmentsToRawFile(segDir, "vid", parsedVideo.segments.size, vidInitBytes, candidateVidRaw, taskId) { done, tot ->
+              val p = 90 + ((done * 2) / tot.coerceAtLeast(1)).coerceIn(0, 2)
+              emitStage(p, "Merging segments...")
+            }
+          ) {
             partFile.delete()
             segDir.deleteRecursively()
             emitDownloadProgress(taskId, 0, "cancelled")
             return@execute
           }
-          audRawFile = candidateAudRaw
+          vidRawFile = candidateVidRaw
+
+          var audRawFile: File? = null
+          if (parsedAudio != null) {
+            val candidateAudRaw = File(segDir, "aud_raw.bin")
+            if (!assembleSegmentsToRawFile(segDir, "aud", parsedAudio.segments.size, audInitBytes, candidateAudRaw, taskId)) {
+              partFile.delete()
+              segDir.deleteRecursively()
+              emitDownloadProgress(taskId, 0, "cancelled")
+              return@execute
+            }
+            audRawFile = candidateAudRaw
+          }
+
+          val expectedDurationUs = (parsedVideo.totalDurationSec * 1_000_000.0).toLong().coerceAtLeast(0L)
+          emitStage(92, "Preparing audio...")
+          remuxOk = remuxTracksToMp4(
+            vidRawFile,
+            audRawFile,
+            stageMp4File,
+            taskId,
+            expectedDurationUs = expectedDurationUs,
+            onAudioProgress = { frac ->
+              emitStage(92 + (frac * 2f).toInt().coerceIn(0, 2), "Preparing audio...")
+            },
+            onProgress = { frac ->
+              emitStage(94 + (frac * 4f).toInt().coerceIn(0, 4), "Saving video...")
+            }
+          )
         }
-
-        activeDownloadProgress[taskId] = displayTitle to 98
-        emitDownloadProgress(taskId, 98, "downloading", null, subFilePath, totalDownloaded.get(), 0L, null, subtitlePathsJsonStr)
-
-        val stageMp4File = File(dir, "$safeBase.mux.mp4")
-        val remuxOk = remuxTracksToMp4(vidRawFile, audRawFile, stageMp4File, taskId)
 
         if (cancelledDownloads[taskId] == true) {
           stageMp4File.delete()
@@ -3339,19 +4144,27 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
 
         val finalPlayableUri: String
         val finalSize: Long
-        if (remuxOk) {
+        if (directMediaStoreUri != null) {
+          segDir.deleteRecursively()
+          finalSize = directMediaStoreSize
+          finalPlayableUri = directMediaStoreUri
+        } else if (remuxOk) {
           segDir.deleteRecursively()
           finalSize = stageMp4File.length()
-          finalPlayableUri = publishVideoToGallery(stageMp4File, safeBase, "mp4", "video/mp4", displayTitle, taskId)
+          emitStage(98, "Saving video...", finalSize)
+          finalPlayableUri = publishVideoToGallery(stageMp4File, safeBase, "mp4", "video/mp4", displayTitle, taskId) { frac ->
+            emitStage(98 + (frac * 1f).toInt().coerceIn(0, 1), "Saving video...", finalSize)
+          }
         } else {
           stageMp4File.delete()
           val fallbackExt = if (parsedVideo.initMapUrl != null) "mp4" else "ts"
           val fallbackMime = if (fallbackExt == "mp4") "video/mp4" else "video/mp2t"
           val stageFallback = File(dir, "$safeBase.fallback.$fallbackExt")
           if (stageFallback.exists()) stageFallback.delete()
-          vidRawFile.renameTo(stageFallback)
+          vidRawFile?.renameTo(stageFallback)
           segDir.deleteRecursively()
           finalSize = stageFallback.length()
+          emitStage(98, "Saving video...", finalSize)
           finalPlayableUri = if (fallbackExt == "mp4") {
             publishVideoToGallery(stageFallback, safeBase, "mp4", fallbackMime, displayTitle, taskId)
           } else {
@@ -3377,7 +4190,10 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
           finalSize,
           null,
           subtitlePathsJsonStr,
-          publicSubFilePath
+          publicSubFilePath,
+          null,
+          detectedVideoDims[0],
+          detectedVideoDims[1]
         )
       } catch (t: Throwable) {
         val msg = t.cause?.message ?: t.message ?: "Download failed"
@@ -3396,8 +4212,9 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
         }
       } finally {
         activeDownloadProgress.remove(taskId)
+        activeDownloadStage.remove(taskId)
         activeDownloadSegDirs.remove(taskId)
-        syncDownloadForegroundNotification()
+        syncDownloadForegroundNotification(force = true)
       }
     }
   }
@@ -3406,7 +4223,8 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
   fun cancelDownload(taskId: String, promise: Promise) {
     cancelledDownloads[taskId] = true
     activeDownloadProgress.remove(taskId)
-    syncDownloadForegroundNotification()
+    activeDownloadStage.remove(taskId)
+    syncDownloadForegroundNotification(force = true)
     ioExecutor.execute {
       activeDownloadSegDirs.remove(taskId)?.let { dir ->
         try { dir.deleteRecursively() } catch (_: Throwable) {}
@@ -3849,6 +4667,86 @@ class AniPlayNativeModule(reactContext: ReactApplicationContext) :
     try {
       expo.modules.video.ExpoVideoHlsPrefetcher.setStandbyStream(primaryUrl, standbyUrl, referer)
     } catch (_: Throwable) {}
+  }
+
+  /**
+   * Controls automatic Cronet (HTTP/3 QUIC + BoringSSL) fallback on TLS/transport errors.
+   */
+  @ReactMethod
+  fun setCronetFallbackEnabled(enabled: Boolean) {
+    try {
+      expo.modules.video.ExpoVideoHlsPrefetcher.cronetFallbackEnabled = enabled
+    } catch (_: Throwable) {}
+  }
+
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun isCronetAvailable(): Boolean {
+    return try {
+      expo.modules.video.ExpoVideoHlsPrefetcher.isCronetReady()
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @ReactMethod
+  fun enqueueSyncOutbox(
+    supabaseUrl: String,
+    anonKey: String,
+    accessToken: String,
+    userId: String,
+    animeId: String,
+    op: String,
+    payloadJson: String?,
+  ) {
+    ioExecutor.execute {
+      try {
+        AniPlaySyncOutbox.enqueue(
+          reactApplicationContext,
+          supabaseUrl,
+          anonKey,
+          accessToken,
+          userId,
+          animeId,
+          op,
+          payloadJson,
+        )
+      } catch (_: Throwable) {}
+    }
+  }
+
+  @ReactMethod
+  fun getPendingSyncOutbox(promise: Promise) {
+    ioExecutor.execute {
+      try {
+        promise.resolve(AniPlaySyncOutbox.getPendingJson(reactApplicationContext))
+      } catch (_: Throwable) {
+        promise.resolve("[]")
+      }
+    }
+  }
+
+  @ReactMethod
+  fun clearSyncOutboxKeys(keys: ReadableArray, promise: Promise) {
+    ioExecutor.execute {
+      try {
+        val list = ArrayList<String>(keys.size())
+        for (i in 0 until keys.size()) {
+          val k = keys.getString(i)
+          if (!k.isNullOrBlank()) list.add(k)
+        }
+        AniPlaySyncOutbox.clearKeys(reactApplicationContext, list)
+      } catch (_: Throwable) {}
+      promise.resolve(true)
+    }
+  }
+
+  @ReactMethod
+  fun clearSyncOutbox() {
+    ioExecutor.execute {
+      try {
+        AniPlaySyncOutbox.clearAll(reactApplicationContext)
+      } catch (_: Throwable) {}
+    }
   }
 
   @ReactMethod

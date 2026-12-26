@@ -482,7 +482,7 @@ export default function PlayerScreen({ route, navigation }) {
   } = useAnimeStream({
     anime: isOffline ? null : anime,
     epParam: currentEp,
-    playParam: !isOffline && playerReady,
+    playParam: !isOffline,
     settings,
     showToast,
     totalEps: initialAiredEps,
@@ -804,20 +804,31 @@ export default function PlayerScreen({ route, navigation }) {
     return src.filter(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl));
   }, [englishDubServers, dubServers, servers, isEpDubAvailable]);
 
-  const hasEnglishDub = actualDubServers.length > 0 || (isEpDubAvailable === true && checkAnimeDubFromCache(anime, currentEp) !== false);
-
   const actualSubServers = useMemo(() => {
     const src = subServers?.length ? subServers : servers.filter(s => (s.type || 'sub') === 'sub');
     return src.filter(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl));
   }, [subServers, servers]);
 
-  const hasSubTrack = useMemo(() => {
-    if (actualSubServers.length > 0) return true;
-    if (servers.length === 0) return true;
-    if (isScraping && audioTrack === 'sub') return true;
-    return false;
-  }, [actualSubServers.length, servers.length, isScraping, audioTrack]);
+  const hasActiveReadySub = Boolean(
+    activeServer &&
+    (activeServer.type || 'sub') === 'sub' &&
+    (activeUrl || (!activeServer.isPlaceholder && (activeServer.videoUrl || activeServer.embedUrl)))
+  );
+  const hasActiveReadyDub = Boolean(
+    isEpDubAvailable !== false &&
+    activeServer &&
+    activeServer.type === 'dub' &&
+    (activeUrl || (!activeServer.isPlaceholder && (activeServer.videoUrl || activeServer.embedUrl)))
+  );
 
+  const hasSubTrack = actualSubServers.length > 0 || hasActiveReadySub;
+  const hasEnglishDub = actualDubServers.length > 0 || hasActiveReadyDub || (
+    isEpDubAvailable === true &&
+    checkAnimeDubFromCache(anime, currentEp) !== false &&
+    (actualSubServers.length > 0 || hasActiveReadySub)
+  );
+
+  const hasTrackServers = hasSubTrack || hasEnglishDub;
   const canSwitchAudio = hasSubTrack && hasEnglishDub;
 
   const trackServerList = useMemo(() => {
@@ -1056,13 +1067,14 @@ export default function PlayerScreen({ route, navigation }) {
     );
   const isLandscapeDims = Platform.OS === 'web' ? true : dims.width > dims.height;
   const playerBoxStyle = inPip
-    ? { flex: 1, width: '100%', backgroundColor: '#000' }
+    ? { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#000' }
     : fsActive
       ? (isLandscapeDims
         ? { width: dims.width, height: dims.height, backgroundColor: '#000' }
         : { flex: 1, width: '100%', backgroundColor: '#000' })
       : { width: dims.width, height: portraitVideoHeight, backgroundColor: '#000' };
 
+  const isPlayerLoading = !isOffline && (!playerReady || extracting || (!finalStreamUrl && !streamErr));
   const isLoading = !isOffline && (!playerReady || isScraping || extracting || (!finalStreamUrl && !streamErr));
 
   return (
@@ -1230,7 +1242,7 @@ export default function PlayerScreen({ route, navigation }) {
             streamUrl={finalStreamUrl}
             headers={headers}
             audioTrack={isOffline ? (activeOfflineDownload?.track || initialAudio || 'sub') : (activeType || activeServer?.type || audioTrack || 'sub')}
-            loading={Boolean(isLoading || !playerReady)}
+            loading={Boolean(isPlayerLoading || !playerReady)}
             isOffline={isOffline}
             fullscreen={fsActive}
             orientationTarget={exitingFs ? 'portrait' : (fsActive ? 'landscape' : 'portrait')}
@@ -1240,7 +1252,21 @@ export default function PlayerScreen({ route, navigation }) {
             viewportWidth={dims.width}
             viewportHeight={dims.height}
             onFullscreenChange={handleFullscreenChange}
-            onPictureInPictureChange={setInPip}
+            onPictureInPictureChange={(nextInPip) => {
+              const entering = Boolean(nextInPip);
+              setInPip(entering);
+              cancelAnimation(portalOpacity);
+              cancelAnimation(portalTranslateY);
+              if (entering) {
+                portalOpacity.value = 0;
+                portalTranslateY.value = 8;
+              } else {
+                portalOpacity.value = 0;
+                portalTranslateY.value = 8;
+                portalOpacity.value = withTiming(1, { duration: 240, easing: COLOROS_EASE_OUT });
+                portalTranslateY.value = withTiming(0, { duration: 240, easing: COLOROS_EASE_OUT });
+              }
+            }}
             title={currentEpTitle ? `Ep ${currentEp}: ${currentEpTitle}` : `${animeTitle} - Episode ${currentEp}`}
             savedResumeTime={savedResumeTime}
             onProgress={handleProgress}
@@ -1289,7 +1315,9 @@ export default function PlayerScreen({ route, navigation }) {
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={[styles.nowPlayingLabel, { color: accentColor }]}>NOW PLAYING</Text>
             <Text style={styles.nowPlayingTitle} numberOfLines={1}>
-              Episode {currentEp}{currentEpTitle ? ` · ${currentEpTitle}` : ''} · {animeTitle}
+              Episode {currentEp}
+              {currentEpTitle && !new RegExp(`^episode\\s*${currentEp}$`, 'i').test(String(currentEpTitle).trim()) ? ` · ${currentEpTitle}` : ''}
+              {' · '}{animeTitle}
             </Text>
           </View>
         </Animated.View>
@@ -1297,6 +1325,7 @@ export default function PlayerScreen({ route, navigation }) {
         {/* Sub / Dub Segmented Switch + Server Pills */}
         {!isOffline ? (
           <View style={styles.serverSection}>
+            {hasTrackServers ? (
             <View
               style={styles.audioSegmentTrack}
               onLayout={(e) => setSegTrackWidth(e.nativeEvent.layout.width)}
@@ -1354,6 +1383,7 @@ export default function PlayerScreen({ route, navigation }) {
                 </SpringPressable>
               ) : null}
             </View>
+            ) : null}
 
             <ScrollView
               horizontal
@@ -1595,7 +1625,7 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
   },
   portalBody: { flex: 1, backgroundColor: '#04040a' },
-  portalHidden: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 320, opacity: 0, pointerEvents: 'none' },
+  portalHidden: { position: 'absolute', left: 0, bottom: 0, width: 0, height: 0, opacity: 0, overflow: 'hidden', pointerEvents: 'none' },
   nowPlayingBar: {
     flexDirection: 'row',
     alignItems: 'center',

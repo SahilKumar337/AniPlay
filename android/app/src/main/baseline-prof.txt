@@ -13,6 +13,9 @@ Lcom/aniplay/aniplay/AniPlayTabSceneView;
 Lcom/aniplay/aniplay/AniPlayHeroPagerView;
 Lcom/aniplay/aniplay/AniPlayHeroPagerViewManager;
 Lcom/aniplay/aniplay/ScopedBlurApi31Renderer;
+Lcom/aniplay/aniplay/AniPlayResilientDns;
+Lcom/aniplay/aniplay/AniPlaySyncOutbox;
+Lcom/aniplay/aniplay/AniPlaySyncJobService;
 
 # ── AndroidX Physics Springs, Lifecycle, RecyclerView & WindowInsets ──────────
 HSPLandroidx/dynamicanimation/animation/**;->**(**)**
@@ -56,8 +59,12 @@ HSPLandroidx/media3/exoplayer/video/**;->**(**)**
 HSPLandroidx/media3/exoplayer/audio/**;->**(**)**
 HSPLandroidx/media3/extractor/**;->**(**)**
 HSPLandroidx/media3/datasource/**;->**(**)**
+HSPLandroidx/media3/datasource/okhttp/**;->**(**)**
+HSPLandroidx/media3/datasource/cronet/**;->**(**)**
+HSPLandroidx/media3/session/**;->**(**)**
 HSPLandroidx/media3/ui/**;->**(**)**
 
-# ── OkHttp HTTP/2 & Okio Buffers ──────────────────────────────────────────────
+# ── OkHttp HTTP/2, Cronet QUIC/BoringSSL & Okio Buffers ───────────────────────
 HSPLokhttp3/**;->**(**)**
 HSPLokio/**;->**(**)**
+HSPLorg/chromium/net/**;->**(**)**

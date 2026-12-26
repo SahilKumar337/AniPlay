@@ -14,6 +14,7 @@ import Svg, { Defs, LinearGradient as SvgGradient, Stop, Text as SvgText } from 
 import { Play } from 'lucide-react-native';
 import { getTitle, getCover } from '../api/anilist.js';
 import { checkAnimeDubFromCache } from '../utils/animeStreamUtils.js';
+import { prefetchStaticAnime } from '../utils/staticCatalog.js';
 import { SpringPressable } from './MotionPrimitives.jsx';
 import { COLORS, LIGHT_COLORS, TYPE } from '../constants/theme.js';
 
@@ -60,7 +61,8 @@ function AnimeCard({
   const handlePressIn = useCallback(() => {
     cancelAnimation(glazeSV);
     glazeSV.value = withTiming(1, { duration: 120, easing: Easing.bezier(0.25, 0.85, 0.3, 1.0) });
-  }, [glazeSV]);
+    if (anime?.id) prefetchStaticAnime(anime.id, anime?.status || null);
+  }, [glazeSV, anime?.id]);
   const handlePressOut = useCallback(() => {
     cancelAnimation(glazeSV);
     glazeSV.value = withTiming(0, { duration: 235, easing: Easing.bezier(0.22, 1.0, 0.36, 1.0) });

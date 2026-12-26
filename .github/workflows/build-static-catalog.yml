@@ -71,6 +71,10 @@ jobs:
             Access-Control-Allow-Origin: *
             Cache-Control: public, max-age=600, stale-while-revalidate=3600
 
+          /v1/airing-detail/*
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=600, stale-while-revalidate=3600
+
           /v1/airing.json
             Access-Control-Allow-Origin: *
             Cache-Control: public, max-age=600, stale-while-revalidate=3600

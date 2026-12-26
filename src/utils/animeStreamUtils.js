@@ -56,7 +56,17 @@ export function getServerFamily(server) {
     return 'hindi_vidstream';
   }
 
-  // Server 1 (Primary: MegaVid / Zoko / Waves) - Check stream/embed/referer domains FIRST so MegaVid/Zoko NEVER gets misclassified!
+  // S3 (Light Direct MP4: AniHoshi) - Check before Waves/MegaVid so MP4 stays strictly isolated from HLS S2!
+  if (
+    server.family === 'anihoshi' ||
+    all.includes('anihoshi.tv') ||
+    name === 's3' || orig === 's3' ||
+    name === 'server 3'
+  ) {
+    return 'anihoshi';
+  }
+
+  // S2 (Backup Adaptive HLS: Zoko / MegaVid / Waves) - Check stream/embed/referer domains FIRST so it never gets misclassified!
   if (
     server.family === 'megavid' ||
     name.includes('megavid') || orig.includes('megavid') ||
@@ -77,13 +87,15 @@ export function getServerFamily(server) {
     all.includes('emeralddrift') ||
     all.includes('play.echovideo.ru') ||
     name.includes('waves') || orig.includes('waves') ||
+    name === 's2' || orig === 's2' ||
     server.family === 'waves'
   ) {
     return 'waves';
   }
 
-  // AniHD / MegaPlay / MegaCloud / HD-1 / HD-2 (Family 1)
+  // S1 (Primary Fastest Adaptive HLS: AniHD / MegaPlay / MegaCloud / HD-2 / Vidstream-2)
   if (
+    name === 's1' || orig === 's1' ||
     name.includes('anihd') || orig.includes('anihd') ||
     name.includes('megaplay') || orig.includes('megaplay') ||
     name.includes('megacloud') || orig.includes('megacloud') ||
@@ -158,17 +170,30 @@ export function isFamilyStreamContaminated(family, url, referer = '') {
   const fam = (family || '').toLowerCase();
   const u = `${url} ${referer || ''}`.toLowerCase();
   if (fam === 'anihd' || fam === 'hd-1' || fam === 'hd-2' || fam.includes('megaplay') || fam.includes('megacloud') || fam === 'other') {
-    // AniHD must NEVER contain Waves stream URLs or referers
-    if (u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') || u.includes('savedly') || u.includes('burntburst') || u.includes('play.echovideo.ru')) {
+    // S1 (AniHD) must NEVER contain S2 (Zoko/MegaVid/Waves) or S3 (AniHoshi MP4) URLs
+    if (
+      u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') ||
+      u.includes('savedly') || u.includes('burntburst') || u.includes('play.echovideo.ru') ||
+      u.includes('zokoanime') || u.includes('dramahot') || u.includes('drama1.cfd') ||
+      u.includes('anihoshi.tv')
+    ) {
       return true;
     }
   } else if (fam === 'waves') {
-    // Waves must NEVER contain MegaPlay / Nexabloom / Server 2 CDN URLs
+    // S2 (Waves/Zoko HLS) must NEVER contain S1 (MegaPlay/Nexabloom/NekoTube) or S3 (AniHoshi MP4) URLs
     if (
       u.includes('megaplay.buzz') || u.includes('nexabloom') || u.includes('midnightvale') ||
       u.includes('vid.megaplay.su') || u.includes('nekotube') || u.includes('veloxcdn') ||
       u.includes('crystaldrift') || u.includes('mistyhorizon') || u.includes('vidtube.site') ||
-      u.includes('imgnex') || u.includes('shiora')
+      u.includes('imgnex') || u.includes('shiora') || u.includes('anihoshi.tv')
+    ) {
+      return true;
+    }
+  } else if (fam === 'anihoshi') {
+    // S3 (AniHoshi MP4) must never hold HLS playlists from S1 or S2
+    if (
+      u.includes('.m3u8') || u.includes('megaplay.buzz') || u.includes('nexabloom') ||
+      u.includes('nekotube') || u.includes('dramahot') || u.includes('drama1.cfd')
     ) {
       return true;
     }
@@ -189,9 +214,10 @@ export function getCanonicalFamilyRank(family, isHindi = false) {
     return 4;
   }
   if (family === 'hstream') return 1;
-  if (family === 'waves') return 1;
-  if (family === 'anihd') return 2;
-  return 3;
+  if (family === 'anihd') return 1;    // S1: Fastest Adaptive HLS (nekotube.cc / veloxcdn)
+  if (family === 'waves') return 2;    // S2: Backup Adaptive HLS (hls1.drama1.cfd / megavid)
+  if (family === 'anihoshi') return 3; // S3: Light Direct MP4 (cdn.anihoshi.tv)
+  return 4;
 }
 
 export const sortServers = (list, isScrapingActive = false) => {
@@ -248,8 +274,8 @@ export const sortServers = (list, isScrapingActive = false) => {
       // 1. Direct stream ready (avoid raw embed URLs or ISP-blocked tiktokcdn)
       const aUrlLow = (a.videoUrl || '').toLowerCase();
       const bUrlLow = (b.videoUrl || '').toLowerCase();
-      const aDirect = (aUrlLow.includes('.m3u8') && !aUrlLow.includes('proxy/placeholder') && !aUrlLow.includes('megaplay.buzz/stream/') && !aUrlLow.includes('vidtube.site/stream/') && !aUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
-      const bDirect = (bUrlLow.includes('.m3u8') && !bUrlLow.includes('proxy/placeholder') && !bUrlLow.includes('megaplay.buzz/stream/') && !bUrlLow.includes('vidtube.site/stream/') && !bUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
+      const aDirect = ((aUrlLow.includes('.m3u8') || aUrlLow.includes('.mp4')) && !aUrlLow.includes('proxy/placeholder') && !aUrlLow.includes('megaplay.buzz/stream/') && !aUrlLow.includes('vidtube.site/stream/') && !aUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
+      const bDirect = ((bUrlLow.includes('.m3u8') || bUrlLow.includes('.mp4')) && !bUrlLow.includes('proxy/placeholder') && !bUrlLow.includes('megaplay.buzz/stream/') && !bUrlLow.includes('vidtube.site/stream/') && !bUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
       if (aDirect !== bDirect) return aDirect - bDirect;
 
       // 2. Penalize unhealthy / stalling CDNs (502/timeout telemetry + Worker QoE + known slow mirrors)
@@ -257,10 +283,12 @@ export const sortServers = (list, isScrapingActive = false) => {
       if (Math.abs(qoeDelta) >= 0.45) return qoeDelta;
 
       const cdnTier = (u) => {
-        if (!u || !u.includes('.m3u8')) return 1;
-        if (u.includes('tiktokcdn.com')) return 4;
-        if (u.includes('veloxcdn')) return 2;
-        return 0;
+        if (!u) return 2;
+        if (u.includes('tiktokcdn.com')) return 5;
+        if (u.includes('nekotube') || u.includes('nexabloom')) return 0;
+        if (u.includes('veloxcdn') || u.includes('imgnex') || u.includes('megavid.buzz/vid/') || u.includes('drama1.cfd') || u.includes('anihoshi.tv')) return 1;
+        if (u.includes('dramahot.top') || u.includes('crystaldrift') || u.includes('mistyhorizon') || u.includes('cp.megavid.buzz')) return 3;
+        return 2;
       };
       const aTier = cdnTier(aUrlLow);
       const bTier = cdnTier(bUrlLow);
@@ -339,20 +367,22 @@ export const sortServers = (list, isScrapingActive = false) => {
     const trkKey = isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
     const cRank = getCanonicalFamilyRank(s.family, isHindi);
 
-    // Canonical rank is deterministic:
-    // Waves / MegaVid / Zoko is ALWAYS rank 1 (Server 1).
-    // AniHD / MegaPlay is ALWAYS rank 2 (Server 2).
-    // AniHD NEVER masquerades as Server 1 even if MegaVid/Waves is absent or still loading!
+    // Canonical rank is deterministic (Option B — strictly isolated families, short labels):
+    // S1 (rank 1): AniHD / MegaPlay HLS (nekotube.cc primary, bb.veloxcdn.team backup)
+    // S2 (rank 2): Zoko / MegaVid HLS (hls1.drama1.cfd primary, hls.dramahot.top / megavid backup)
+    // S3 (rank 3): AniHoshi direct MP4 (cdn.anihoshi.tv, shown only when available)
     let rank = cRank;
     if (!rank || rank > 4) {
       trackCounts[trkKey] = (trackCounts[trkKey] || 0) + 1;
-      rank = Math.max(3, trackCounts[trkKey]);
+      rank = Math.max(4, trackCounts[trkKey]);
     }
 
     s.rank = rank;
     s.id = `${trkKey}_${rank}`;
     s.track = trkKey;
-    s.displayName = rank === 1 ? 'Server 1 (Fastest)' : `Server ${rank}`;
+    s.displayName = isHindi
+      ? (rank === 1 ? 'Server 1 (Fastest)' : `Server ${rank}`)
+      : `S${rank}`;
     s.name = s.displayName;
     if (isHindi) {
       if (s.family === 'hindi_vidstream' || (s.originalName || '').toLowerCase().includes('vidstream') || (s.name || '').toLowerCase().includes('vidstream')) {
@@ -368,22 +398,21 @@ export const sortServers = (list, isScrapingActive = false) => {
       }
     } else {
       s.provider = s.family === 'anihd' ? 'AniHD'
-        : (s.family === 'waves' ? 'MegaVid'
-          : (s.family === 'gogo' ? 'Gogo' : 'Mirror'));
+        : (s.family === 'waves' ? 'ZokoAnime'
+          : (s.family === 'anihoshi' ? 'AniHoshi MP4'
+            : (s.family === 'gogo' ? 'Gogo' : 'Mirror')));
     }
   }
 
-  // ⚡ User Requirement: Strictly maintain ONLY TWO primary servers for SUB and DUB:
-  // Server 1 (Fastest) and Server 2.
-  // Any extra servers (e.g. Gogo, Vidstreaming, extra mirrors) MUST NEVER appear as "Server 3" in the UI.
-  // Instead, attach them as backup mirrors under Server 1 so failover works seamlessly without UI clutter!
+  // Keep S1 (anihd HLS), S2 (waves HLS), and S3 (anihoshi MP4 when present) cleanly separated;
+  // fold any extra rank > 3 servers as hidden backup mirrors under S1 (or S2 if S1 absent).
   const primaryVisibleServers = [];
   const extraMirrorsByTrack = { sub: [], dub: [], hindi: [] };
 
   for (const s of deduplicated) {
     const isHindi = s.isHindi || s.family?.startsWith('hindi_') || isHindiServer(s);
     const trkKey = isHindi ? 'hindi' : ((s.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub');
-    if (!isHindi && s.rank > 2) {
+    if (!isHindi && s.rank > 3) {
       extraMirrorsByTrack[trkKey].push(s);
     } else {
       primaryVisibleServers.push(s);
@@ -537,9 +566,16 @@ export function getAiredEpisodeCount(anime) {
   const isAiring = anime.status === 'RELEASING';
 
   if (isAiring && nextEp && nextEp > 1) {
+    if (Number.isFinite(nextAiringAtMs) && nextAiringAtMs > 0 && nextAiringAtMs <= nowMs) {
+      const planned = Number(anime.episodes) || 0;
+      return planned > 0 ? Math.min(nextEp, planned) : nextEp;
+    }
     return nextEp - 1;
   }
   if (isAiring && nextEp === 1) {
+    if (Number.isFinite(nextAiringAtMs) && nextAiringAtMs > 0 && nextAiringAtMs <= nowMs) {
+      return 1;
+    }
     // If start date is in a past year or anime has multiple episodes listed, nextEp === 1 is invalid/stale
     if ((startYear && startYear < currentYear) || (anime.episodes && anime.episodes > 1)) {
       return anime.episodes || 1;
@@ -1153,7 +1189,7 @@ export const parseMasterPlaylistQualities = async (masterUrl, playlistContent, r
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
-      if (line.includes('#EXT-X-STREAM-INF')) {
+      if (/^#EXT-X-STREAM-INF:/i.test(line)) {
         let name = '';
         let width = 0;
         let height = 0;
@@ -1169,21 +1205,26 @@ export const parseMasterPlaylistQualities = async (masterUrl, playlistContent, r
           bitrate = parseInt(bwMatch[1], 10) || 0;
         }
 
+        const nameMatch = line.match(/NAME="?([^",\s]+)"?/i);
+        const nameNumMatch = nameMatch?.[1]?.trim()?.match(/(\d{3,4})p?/i);
+        const nameNum = nameNumMatch ? parseInt(nameNumMatch[1], 10) : 0;
+        const isStdNameNum = [240, 360, 480, 720, 1080, 1440, 2160].includes(nameNum);
+        const tierMinBps = { 480: 700_000, 720: 1_800_000, 1080: 4_000_000, 1440: 8_000_000, 2160: 15_000_000 };
+
         if (width > 0 || height > 0) {
-          name = normalizeResolutionLabel(width, height) || (height > 0 ? `${height}p` : 'HD');
-        } else {
-          const nameMatch = line.match(/NAME="?([^",\s]+)"?/i);
-          if (nameMatch) {
-            const nm = nameMatch[1].trim();
-            const pMatch = nm.match(/(\d{3,4})p?/i);
-            if (pMatch) {
-              const num = parseInt(pMatch[1], 10);
-              if ([240, 360, 480, 720, 1080, 1440, 2160].includes(num)) {
-                name = `${num}p`;
-                height = num;
-              }
-            }
+          const resLabel = normalizeResolutionLabel(width, height) || (height > 0 ? `${height}p` : 'HD');
+          const resNum = parseInt(resLabel, 10) || height || 0;
+          // Some CDNs mislabel RESOLUTION=640x360 while NAME="480p" & BANDWIDTH>=700kbps on real 854x466 streams.
+          if (isStdNameNum && nameNum > resNum && bitrate >= (tierMinBps[nameNum] || Infinity)) {
+            name = `${nameNum}p`;
+            height = nameNum;
+            width = Math.round((nameNum * 16) / 9);
+          } else {
+            name = resLabel;
           }
+        } else if (isStdNameNum) {
+          name = `${nameNum}p`;
+          height = nameNum;
         }
         if (!name && bitrate > 0) {
           const kbps = Math.round(bitrate / 1000);
@@ -1206,6 +1247,10 @@ export const parseMasterPlaylistQualities = async (masterUrl, playlistContent, r
         }
 
         if (urlLine) {
+          // Skip trick-play I-frame thumbnail playlists and broken <120kbps streams
+          if (/iframes?|trickplay|thumbnail/i.test(urlLine) || (bitrate > 0 && bitrate < 120_000)) {
+            continue;
+          }
           let absoluteUrl = urlLine;
           if (!/^https?:\/\//i.test(urlLine)) {
             try {
@@ -1266,7 +1311,7 @@ export const validateM3U8 = async (m3u8Url, referer) => {
     if (playlist.includes('#EXT-X-STREAM-INF')) {
       const lines = playlist.split('\n');
       for (let i = 0; i < lines.length; i++) {
-        if (lines[i].includes('#EXT-X-STREAM-INF') && lines[i + 1]?.trim()) {
+        if (/^#EXT-X-STREAM-INF:/i.test(lines[i].trim()) && lines[i + 1]?.trim()) {
           let varUrl = lines[i + 1].trim();
           if (!varUrl.startsWith('http')) {
             const base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);

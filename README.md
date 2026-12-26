@@ -1,11 +1,11 @@
 # 🎬 AniPlay — Native 120Hz Android Anime Client
 
-AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming client for Android (`v5.1.0`), powered by **React Native New Architecture (Fabric & Hermes)**, **C++ JSI**, **Android Media3 ExoPlayer**, **Cloudflare Workers**, and **Supabase Cloud Sync**.
+AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming client for Android (`v5.2.0`), powered by **React Native New Architecture (Fabric & Hermes)**, **C++ JSI**, **Android Media3 ExoPlayer**, **Cloudflare Workers + Pages**, and **Supabase Cloud Sync**.
 
 <p align="center">
-  <a href="https://sahilkumar337.github.io/AniPlay/"><strong>⬇️ Quick Download Latest APK (v5.1.0 · 66.4 MB)</strong></a>
+  <a href="https://sahilkumar337.github.io/AniPlay/"><strong>⬇️ Quick Download Latest APK (v5.2.0 · 66.6 MB)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.1.0"><strong>📦 GitHub Release v5.1.0</strong></a>
+  <a href="https://github.com/SahilKumar337/AniPlay/releases/tag/v5.2.0"><strong>📦 GitHub Release v5.2.0</strong></a>
 </p>
 
 ---
@@ -26,17 +26,16 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 
 ---
 
-## 🌟 Key Features (`v5.1.0` — Full `v1.6.1 → v5.1.0` Changelog)
+## 🌟 Key Features (`v5.2.0` — Full `v5.1.0 → v5.2.0` Highlights)
 
-* **⚡ Rebuilt Native 120Hz Engine (`v5.0 → v5.1`):** Powered by React Native `0.88.1` (Fabric & Hermes), **Reanimated 4**, **FlashList**, and a custom **C++ JSI** storage/search engine (`AniPlayEngineJSI`) for instant launches and smooth 120Hz scrolling.
-* **🎬 Android Media3 ExoPlayer Pipeline:** Supports **Picture-in-Picture (PiP)**, background playback audio, pitch-safe `0.25x–4.0x` playback speeds, smart bandwidth prioritization on slow mobile networks, and sticky **SUB / DUB** track locking.
-* **💬 Live Sub Sync & Caption Styling:** Adjust subtitle timing live during playback and customize font size, color, background opacity, and screen position.
-* **📥 Clean Offline MP4 + `.srt` Downloads:** Remuxes video and audio cleanly into synced `.mp4` files with external `.srt` subtitles and exports straight to your phone's **Videos** gallery for offline viewing.
-* **🔐 Fixed Auth & Zero-Loss `v1.6.1` Upgrade (`v5.1`):** Full Hermes **S256 PKCE** crypto fixes Sign Up & Forgot Password, built-in **Supabase** cloud sync keeps Watchlist, Favorites, History, Progress & Comments synced, and in-place upgrades over `v1.6.1` & `v5.0.0` migrate all local data automatically.
-* **🎫 Direct Help & Feedback + My Tickets (`v5.1`):** Submit broken streams, bugs, or anime requests directly to the developer with working **My Tickets** tracking and official **Aniplay DEV** replies.
-* **🧠 Smarter Stream & Refresh Detection (`v5.1`):** Multi-episode & ongoing shows stay playable on refresh while unreleased theatrical movies show accurate streaming availability.
-* **📅 Global Timezone Schedule & Alerts:** 14-day release schedule powered by **AniList** GraphQL with automatic local timezone conversion, unread release alerts, and episode reminders.
-* **🛡️ Universal Multi-ABI & Built-in Auto-Updater:** Signed universal APK (`arm64-v8a` + `armeabi-v7a` + `x86_64`) with in-app **GitHub Releases** force/OTA update support.
+* **⚡ Faster `S1 / S2 / S3` Streaming & Failover (`v5.2`):** Clean `S1 / S2 / S3` server layout with single-request edge resolving, native `720p` HLS prefetching, smarter CDN ranking, and zero-stall multi-mirror failover.
+* **🎧 Smarter Audio & Auto-Select Dub (`v5.2`):** Added an **Auto-Select Dub** setting, automatic **Sub → Dub** fallback when Sub is unavailable on load, duplicate-audio protection on Dub streams, and fixed the missing `Subtitled (SUB)` bar on Sub-only shows.
+* **🎯 Accurate Quality Selection (`v5.2`):** Removed broken ghost / trick-play qualities (such as `360p 0.0 Mbps`) and mislabeled resolutions, with automatic revert to **Auto** if a chosen quality stalls or fails.
+* **📥 Instant Single-Pass MP4 Downloads (`v5.2`):** Direct **Media3** muxing with zero temp files, synced in-app & notification progress percentages, real decoded quality labels, and cleaner download lists.
+* **🚀 Near-Instant Anime Details & Fresh Episodes (`v5.2`):** Status-aware **Cloudflare Pages** sharded CDN (`20k+` anime), finger-down card prewarming, 0ms local cache hits, and automatic live detection when newly released episodes air.
+* **🔄 Self-Healing Catalog & Auto-Fixes (`v5.2`):** 12-hour automated catalog refreshes, remote slug/override hot-fixes without requiring a new APK, plus **Harem** filter in Browse & Search.
+* **🛠️ UI, Stability & Native 120Hz Engine (`v5.0–v5.2`):** React Native `0.88.1` (Fabric & Hermes), **C++ JSI** storage, **Media3 ExoPlayer** with PiP, `0.25x–4.0x` speed, Live Sub Sync, fixed Help & Feedback editor, **Supabase** cloud sync, and durable offline sync outbox.
+* **🔐 Zero-Loss Upgrade:** Signed universal APK (`arm64-v8a` + `armeabi-v7a` + `x86_64`) installs directly over `v5.1.0`, `v5.0.0`, and `v1.6.1` while keeping all local data intact.
 
 ---
 
@@ -51,7 +50,7 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 
 ## 📲 Installation
 
-1. Open **[AniPlay Download Page](https://sahilkumar337.github.io/AniPlay/)** (or download **`AniPlay.apk`** directly from **[v5.1.0 Releases](https://github.com/SahilKumar337/AniPlay/releases/tag/v5.1.0)**).
+1. Open **[AniPlay Download Page](https://sahilkumar337.github.io/AniPlay/)** (or download **`AniPlay.apk`** directly from **[v5.2.0 Releases](https://github.com/SahilKumar337/AniPlay/releases/tag/v5.2.0)**).
 2. Tap the downloaded APK — existing **`v1.6.x`** users can update **directly in place** without uninstalling (your Watchlist, Favorites, History, Episode Progress, Settings, and Login migrate automatically).
 3. If Android asks for **"Allow from this source"**, turn it **ON** and tap **Install**.
 

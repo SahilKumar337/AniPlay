@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -24,12 +24,10 @@ export function DownloadListModal({
   anime,
   allEps = [],
   downloadAudioTrack = 'sub',
-  onAudioTrackChange,
   downloadedSet = new Set(),
   downloadProgress = {},
   failedSet = new Set(),
   onDownloadEpisode,
-  hasDub = false,
 }) {
   const insets = useSafeAreaInsets();
   const { isDarkMode, accentColor } = useThemeApp();
@@ -37,10 +35,6 @@ export function DownloadListModal({
 
   const totalPages = Math.max(1, Math.ceil(allEps.length / EP_PAGE_SIZE));
   const [page, setPage] = useState(0);
-
-  useEffect(() => {
-    if (!hasDub && downloadAudioTrack === 'dub') onAudioTrackChange?.('sub');
-  }, [hasDub, downloadAudioTrack, onAudioTrackChange]);
 
   const pagedEps = useMemo(() => {
     if (allEps.length <= EP_PAGE_SIZE) return allEps;
@@ -54,10 +48,13 @@ export function DownloadListModal({
 
   const renderEpisodeItem = useCallback(
     ({ item: ep }) => {
-      const epKey = `${ep}_${downloadAudioTrack}`;
-      const isDl = downloadedSet.has(epKey);
-      const isFail = failedSet.has(epKey);
-      const pct = downloadProgress[epKey];
+      const subKey = `${ep}_sub`;
+      const dubKey = `${ep}_dub`;
+      const isDl = downloadedSet.has(subKey) || downloadedSet.has(dubKey);
+      const isFail = failedSet.has(subKey) || failedSet.has(dubKey);
+      const pct = typeof downloadProgress[subKey] === 'number'
+        ? downloadProgress[subKey]
+        : (typeof downloadProgress[dubKey] === 'number' ? downloadProgress[dubKey] : undefined);
 
       return (
         <SpringPressable
@@ -89,13 +86,10 @@ export function DownloadListModal({
         </SpringPressable>
       );
     },
-    [downloadAudioTrack, downloadedSet, failedSet, downloadProgress, onDownloadEpisode, isDarkMode, theme, accentColor]
+    [downloadedSet, failedSet, downloadProgress, onDownloadEpisode, isDarkMode, theme, accentColor]
   );
 
-  const keyExtractorEp = useCallback(
-    (ep) => `dl_ep_${ep}_${downloadAudioTrack}`,
-    [downloadAudioTrack]
-  );
+  const keyExtractorEp = useCallback((ep) => `dl_ep_${ep}`, []);
 
   return (
     <FastSheetModal visible={Boolean(open)} scrollable onRequestClose={() => onOpenChange?.(false)}>
@@ -108,69 +102,19 @@ export function DownloadListModal({
           innerStyle={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 32) + 12 }]}
         >
           <View style={styles.sheetHeader}>
-            <View>
+            <View style={{ flex: 1, paddingRight: 12 }}>
               <Text style={[styles.title, { color: theme.textPrimary }]}>Download Episodes</Text>
               <Text style={[TYPE.meta, { color: theme.textSecondary, fontSize: 12 }]}>Save for offline playback</Text>
             </View>
-            <View style={styles.headerRight}>
-              <View
-                style={[
-                  styles.trackToggle,
-                  {
-                    backgroundColor: isDarkMode ? 'rgba(255,255,255,0.08)' : theme.wellBg,
-                    borderWidth: 1,
-                    borderColor: isDarkMode ? 'rgba(255,255,255,0.14)' : theme.wellBorder,
-                  },
-                ]}
-              >
-                <SpringPressable
-                  scaleTo={0.97}
-                  onPress={() => onAudioTrackChange?.('sub')}
-                  style={[styles.trackBtn, downloadAudioTrack === 'sub' && { overflow: 'hidden', backgroundColor: accentColor }]}
-                >
-                  {downloadAudioTrack === 'sub' ? (
-                    <LinearGradient
-                      colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
-                      start={{ x: 0.5, y: 0 }}
-                      end={{ x: 0.5, y: 1 }}
-                      style={StyleSheet.absoluteFill}
-                      pointerEvents="none"
-                    />
-                  ) : null}
-                  <Text style={[TYPE.badge, { color: downloadAudioTrack === 'sub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>SUB</Text>
-                </SpringPressable>
-                <SpringPressable
-                  scaleTo={0.97}
-                  disabled={!hasDub}
-                  onPress={() => hasDub && onAudioTrackChange?.('dub')}
-                  style={[
-                    styles.trackBtn,
-                    downloadAudioTrack === 'dub' && { overflow: 'hidden', backgroundColor: accentColor },
-                    !hasDub && { opacity: 0.35 },
-                  ]}
-                >
-                  {downloadAudioTrack === 'dub' ? (
-                    <LinearGradient
-                      colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
-                      start={{ x: 0.5, y: 0 }}
-                      end={{ x: 0.5, y: 1 }}
-                      style={StyleSheet.absoluteFill}
-                      pointerEvents="none"
-                    />
-                  ) : null}
-                  <Text style={[TYPE.badge, { color: downloadAudioTrack === 'dub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>DUB</Text>
-                </SpringPressable>
-              </View>
-              <FloatingCircleButton
-                isDarkMode={isDarkMode}
-                size={34}
-                accentColor={accentColor}
-                accessibilityLabel="Close download list"
-                onPress={() => onOpenChange?.(false)}
-              >
-                <X size={16} color={theme.textSecondary} />
-              </FloatingCircleButton>
-            </View>
+            <FloatingCircleButton
+              isDarkMode={isDarkMode}
+              size={34}
+              accentColor={accentColor}
+              accessibilityLabel="Close download list"
+              onPress={() => onOpenChange?.(false)}
+            >
+              <X size={16} color={theme.textSecondary} />
+            </FloatingCircleButton>
           </View>
 
           {totalPages > 1 ? (

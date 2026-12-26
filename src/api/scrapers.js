@@ -1241,7 +1241,7 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
 
   console.log(`[MegaVid] Fetching streams for MAL ID ${idMal} ep ${epNum}...`);
 
-  const fetchTrack = async (type) => {
+  const fetchZokoOnly = async (type) => {
     // ⚡ Fast Primary: Vidstreaming / ZokoAnime clean direct HLS stream (Zero AniKoto watermark)
     try {
       const zokoUrl = `https://zokoanime.video/stream/mal/${idMal}/${epNum}/${type}`;
@@ -1267,13 +1267,33 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
               referer: 'https://zokoanime.video/',
               default: Boolean(t.default)
             }));
-            const sName = type === 'dub' ? 'Server 1 (DUB)' : 'Server 1 (Fastest)';
-            console.log(`[Vidstreaming] Successfully resolved clean ${type} stream for MAL ${idMal} ep ${epNum}`);
+            const edgeBase = (Array.isArray(zokoData.edges?.hosts) ? zokoData.edges.hosts : [])
+              .map(h => (typeof h === 'string' ? h : h?.base))
+              .find(b => b && b.startsWith('http') && !zokoData.src.startsWith(b));
+            let fastSrc = zokoData.src;
+            const zMirrors = [];
+            if (edgeBase) {
+              try {
+                const uObj = new URL(zokoData.src);
+                fastSrc = `${edgeBase.replace(/\/+$/, '')}${uObj.pathname}${uObj.search}`;
+                zMirrors.push({
+                  name: 'Zoko-Origin',
+                  originalName: 'ZokoAnime',
+                  embedUrl: zokoUrl,
+                  videoUrl: zokoData.src,
+                  referer: 'https://zokoanime.video/',
+                  type,
+                  family: 'waves',
+                  isHLS: true,
+                });
+              } catch (_) { }
+            }
+            console.log(`[ZokoAnime] Successfully resolved clean ${type} stream for MAL ${idMal} ep ${epNum}`);
             return {
-              name: sName,
-              displayName: sName,
-              originalName: 'Vidstreaming',
-              videoUrl: zokoData.src,
+              name: 'S2',
+              displayName: 'S2',
+              originalName: 'ZokoAnime',
+              videoUrl: fastSrc,
               embedUrl: zokoUrl,
               type,
               referer: 'https://zokoanime.video/',
@@ -1284,12 +1304,13 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
               introInterval: null,
               outroInterval: null,
               family: 'waves',
-              rank: 1,
-              provider: 'Vidstreaming',
-              _fromScraper: 'Vidstreaming',
+              rank: 2,
+              provider: 'ZokoAnime',
+              _fromScraper: 'ZokoAnime',
               mirrors: [
+                ...zMirrors,
                 {
-                  name: type === 'dub' ? 'MegaVid (DUB)' : 'MegaVid',
+                  name: 'MegaVid',
                   originalName: 'MegaVid',
                   embedUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
                   videoUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
@@ -1306,9 +1327,13 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
     } catch (zErr) {
       console.warn(`[Vidstreaming] Direct Zoko resolution failed for ${type} ep ${epNum}:`, zErr.message);
     }
+    return null;
+  };
 
-    // ⚡ Secondary Fallback: MegaVid API (provider=2 s-90.megavid.se is fast ~800ms, then provider=1)
-    for (const mvProvider of [2, 1]) {
+  const fetchMegaVidOnly = async (type) => {
+    // Prefer provider=1 (megavid.buzz/vid/... HLS, real English Dub) ahead of provider=2 (cp.megavid.buzz / MP4) on DUB
+    const providerOrder = type === 'dub' ? [1, 2] : [2, 1];
+    for (const mvProvider of providerOrder) {
       try {
         const url = `https://megavid.buzz/mal/${idMal}/${epNum}/${type}/source?provider=${mvProvider}`;
         const resp = await clientFetch(url, {
@@ -1359,24 +1384,25 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
           }
         }
 
-        const sName = type === 'dub' ? 'Server 1 (DUB)' : 'Server 1 (Fastest)';
+        const isMp4 = /\.(mp4|mkv|webm)(\?|$)/i.test(data.source) || data.type === 'mp4';
+        const sName = isMp4 ? 'S3' : 'S2';
         return {
           name: sName,
           displayName: sName,
-          originalName: 'MegaVid',
+          originalName: isMp4 ? 'AniHoshi MP4' : 'MegaVid',
           videoUrl: data.source,
           embedUrl: `https://megavid.buzz/mal/${idMal}/${epNum}/${type}`,
           type,
           referer: 'https://megavid.buzz/',
-          isHLS: true,
+          isHLS: !isMp4,
           qualities: [],
           subtitles: subs,
           chapters: data.chapters || [],
           introInterval,
           outroInterval,
-          family: 'waves',
-          rank: 1,
-          provider: 'MegaVid',
+          family: isMp4 ? 'anihoshi' : 'waves',
+          rank: isMp4 ? 3 : 2,
+          provider: isMp4 ? 'AniHoshi MP4' : 'MegaVid',
           _fromScraper: 'MegaVid'
         };
       } catch (err) {
@@ -1386,14 +1412,81 @@ export async function scrapeMegaVid(title, episode, isMovie = false, animeId = n
     return null;
   };
 
+  const fetchSeg0Fingerprint = async (masterUrl, referer = 'https://zokoanime.video/') => {
+    try {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2200) : null;
+      try {
+        const hdrs = { 'User-Agent': UA, ...(referer ? { Referer: referer } : {}) };
+        const mRes = await fetch(masterUrl, { headers: hdrs, ...(ctrl ? { signal: ctrl.signal } : {}) });
+        if (!mRes?.ok) return null;
+        const mTxt = await mRes.text();
+        const mLines = mTxt.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        let mediaUrl = masterUrl;
+        let mediaTxt = mTxt;
+        if (mTxt.includes('#EXT-X-STREAM-INF')) {
+          const vLine = mLines.find((l, i) => !l.startsWith('#') && i > 0 && /720/i.test(mLines[i - 1]))
+            || mLines.find(l => !l.startsWith('#'));
+          if (!vLine) return null;
+          mediaUrl = new URL(vLine, masterUrl).toString();
+          const vRes = await fetch(mediaUrl, { headers: hdrs, ...(ctrl ? { signal: ctrl.signal } : {}) });
+          if (!vRes?.ok) return null;
+          mediaTxt = await vRes.text();
+        }
+        const seg0 = mediaTxt.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'));
+        if (!seg0) return null;
+        const segUrl = new URL(seg0, mediaUrl).toString();
+        const sRes = await fetch(segUrl, { headers: { ...hdrs, Range: 'bytes=0-16383' }, ...(ctrl ? { signal: ctrl.signal } : {}) });
+        if (!sRes?.ok) return null;
+        const bytes = new Uint8Array(await sRes.arrayBuffer());
+        return bytes.length >= 1024 ? bytes.subarray(0, 16384) : null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      return null;
+    }
+  };
+
+  const bytesEqual = (a, b) => {
+    if (!a || !b || a.length !== b.length || a.length < 1024) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+
+  const fetchTrack = async (type) => {
+    const z = await fetchZokoOnly(type);
+    if (z) return z;
+    return fetchMegaVidOnly(type);
+  };
+
   const [subRes, dubRes] = await Promise.allSettled([
     fetchTrack('sub'),
     fetchTrack('dub')
   ]);
 
+  const subSrv = subRes.status === 'fulfilled' ? subRes.value : null;
+  let dubSrv = dubRes.status === 'fulfilled' ? dubRes.value : null;
+
+  // Guard against ZokoAnime returning the exact Japanese SUB stream under /dub (e.g. Kaiju No. 8 Ep 1).
+  if (subSrv?.provider === 'ZokoAnime' && dubSrv?.provider === 'ZokoAnime') {
+    let isFakeDub = Boolean(subSrv.videoUrl && dubSrv.videoUrl && subSrv.videoUrl === dubSrv.videoUrl);
+    if (!isFakeDub && subSrv.videoUrl && dubSrv.videoUrl) {
+      const [subFp, dubFp] = await Promise.all([
+        fetchSeg0Fingerprint(subSrv.videoUrl, subSrv.referer || 'https://zokoanime.video/'),
+        fetchSeg0Fingerprint(dubSrv.videoUrl, dubSrv.referer || 'https://zokoanime.video/'),
+      ]);
+      isFakeDub = bytesEqual(subFp, dubFp);
+    }
+    if (isFakeDub) {
+      console.warn(`[ZokoAnime] Detected fake DUB identical to SUB for MAL ${idMal} ep ${epNum} — falling back to MegaVid DUB`);
+      dubSrv = await fetchMegaVidOnly('dub');
+    }
+  }
+
   const servers = [];
-  if (subRes.status === 'fulfilled' && subRes.value) servers.push(subRes.value);
-  if (dubRes.status === 'fulfilled' && dubRes.value) servers.push(dubRes.value);
+  if (subSrv) servers.push(subSrv);
+  if (dubSrv) servers.push(dubSrv);
 
   if (servers.length === 0) {
     throw new Error(`[MegaVid] No active streams found for MAL ${idMal} ep ${epNum}`);

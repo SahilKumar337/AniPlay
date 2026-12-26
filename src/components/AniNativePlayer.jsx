@@ -270,6 +270,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   const autoPlayedUrlRef = useRef('');
   const autoNextFiredUrlRef = useRef('');
   const manualQualityUrlRef = useRef('');
+  const manualQualitySwitchRef = useRef({ active: false, at: 0, targetKey: '', fallbackDone: false });
+  const applyQualitySelectionRef = useRef(null);
   const selectedQualityRef = useRef(selectedQuality);
   selectedQualityRef.current = selectedQuality;
   const qualitySeekRestoreRef = useRef(null);
@@ -589,7 +591,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     writePlayerProp(p, 'showNowPlayingNotification', false, isComponentActiveRef);
     writePlayerProp(p, 'bufferOptions', {
       preferredForwardBufferDuration: 50,
-      minBufferForPlayback: 1.5,
+      minBufferForPlayback: 0.7,
       minBufferAfterRebuffer: 4.5,
       backBufferDuration: 25,
       maxBufferBytes: 64 * 1024 * 1024,
@@ -612,6 +614,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     const masterUrl = streamUrlRef.current || '';
     if (isUserAction) {
       manualQualityUrlRef.current = masterUrl || '__manual__';
+      if (qKey === 'auto') {
+        manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: false };
+      } else {
+        manualQualitySwitchRef.current = { active: true, at: Date.now(), targetKey: qKey, fallbackDone: false };
+      }
     }
     const list = Array.isArray(qualitiesList) ? qualitiesList : [];
     const curLive = currentTimeRef.current > 0.5 ? currentTimeRef.current : (savedResumeTimeRef.current || 0);
@@ -660,6 +667,18 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     setSelectedQuality(targetKey);
 
     if (!isVideoPlayerAlive(player, canUsePlayerRef) || !masterUrl || masterUrl.startsWith('file://')) return;
+
+    // Single playable quality (e.g. One Piece S1 = 1080p only): avoid tearing down or locking player unnecessarily
+    const validRealQualities = list.filter(q => q.height > 0 && !(q.bitrate > 0 && q.bitrate < 120_000));
+    if (validRealQualities.length <= 1) {
+      applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
+      manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: false };
+      if (isUserAction) {
+        setActiveVideoRes(best?.label || targetKey);
+        onShowToastRef.current?.(`Quality: ${best?.label || targetKey}`);
+      }
+      return;
+    }
 
     const rawNativeTracks = readPlayerProp(player, 'availableVideoTracks', null, canUsePlayerRef);
     const nativeTracksCount = Array.isArray(rawNativeTracks) ? rawNativeTracks.length : 0;
@@ -742,6 +761,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       }
     }
   };
+  applyQualitySelectionRef.current = applyQualitySelection;
 
   useEffect(() => {
     const now = Date.now();
@@ -776,6 +796,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     }
     writePlayerProp(player, 'muted', true, canUsePlayerRef);
     manualQualityUrlRef.current = '';
+    manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: false };
     qualitySeekRestoreRef.current = null;
     failedVariantUrlsRef.current.clear();
     hasSeparateAudioRef.current = false;
@@ -896,6 +917,10 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       const w = Number(t?.size?.width || 0);
       const h = Number(t?.size?.height || 0);
       const bps = Number(t?.peakBitrate || t?.bitrate || t?.averageBitrate || 0);
+      const urlLow = String(t?.url || '').toLowerCase();
+      // Ignore HLS trick-play / I-FRAME thumbnail tracks (e.g. iframes-f3-v1-a1.m3u8 @ 40 kbps -> "360p 0.0 Mbps")
+      if (urlLow.includes('iframe') || urlLow.includes('trickplay') || urlLow.includes('thumbnail')) return;
+      if (bps > 0 && bps < 120_000) return;
       let label = normalizeResolutionLabel(w, h);
       if (!label && bps > 0) {
         const kbps = Math.round(bps / 1000);
@@ -1027,9 +1052,16 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     const nativeTracksCount = Array.isArray(rawNativeTracks) ? rawNativeTracks.length : 0;
     const parsedTiersCount = (videoQualitiesRef.current || []).filter((q) => q.height > 0).length;
     const isSingleVariant = nativeTracksCount === 1 || (parsedTiersCount === 1 && nativeTracksCount <= 1);
-    const baseFatalMs = selectedQualityRef.current === 'auto'
-      ? (isSingleVariant ? 14_000 : 18_000)
-      : 24_000;
+    const isManualQSwitchActive = Boolean(
+      manualQualitySwitchRef.current.active &&
+      !manualQualitySwitchRef.current.fallbackDone &&
+      (Date.now() - manualQualitySwitchRef.current.at) < 25_000
+    );
+    const baseFatalMs = isManualQSwitchActive
+      ? 8_500
+      : (selectedQualityRef.current === 'auto'
+        ? (isSingleVariant ? 7_000 : 9_000)
+        : 11_000);
     const curSpd = Math.max(1.0, playbackSpeedRef.current || 1.0);
     const speedHeadroom = curSpd > 1.05 ? Math.min(1.6, Math.max(1.1, curSpd * 0.85)) : 1.0;
     const fatalTimeoutMs = Math.round(baseFatalMs * speedHeadroom);
@@ -1043,6 +1075,21 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         pendingNetRecoveryRef.current = true;
         bufferingStartedAtRef.current = now;
         if (!isBufferingRef.current) setIsBuffering(true);
+        return;
+      }
+      // If a manual quality jump (e.g. Auto -> 1080p) stalled, revert ONLY quality to Auto on the same server
+      // instead of blacklisting the healthy server or triggering failover/language changes.
+      if (
+        manualQualitySwitchRef.current.active &&
+        !manualQualitySwitchRef.current.fallbackDone &&
+        (now - manualQualitySwitchRef.current.at) < 25_000
+      ) {
+        const failedLabel = manualQualitySwitchRef.current.targetKey || selectedQualityRef.current || 'HD';
+        manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: true };
+        bufferingStartedAtRef.current = now;
+        onShowToastRef.current?.(`Connection too slow for ${failedLabel} — switched back to Auto`);
+        applyQualitySelectionRef.current?.('auto', videoQualitiesRef.current, { isUserAction: false });
+        scheduleStallWatchdogs();
         return;
       }
       if (now - bufStart >= fatalTimeoutMs && stallReportedUrlRef.current !== urlNow) {
@@ -1070,7 +1117,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         const bufferOptions = safeSp > 1.2
           ? {
               preferredForwardBufferDuration: Math.min(75, Math.round(50 * safeSp)),
-              minBufferForPlayback: Math.min(3.5, Math.round(1.5 * safeSp * 10) / 10),
+              minBufferForPlayback: Math.min(2.5, Math.max(0.7, Math.round(0.7 * safeSp * 10) / 10)),
               minBufferAfterRebuffer: Math.min(8.0, Math.round(4.5 * safeSp * 10) / 10),
               backBufferDuration: 25,
               maxBufferBytes: 80 * 1024 * 1024,
@@ -1078,7 +1125,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
             }
           : {
               preferredForwardBufferDuration: 50,
-              minBufferForPlayback: 1.5,
+              minBufferForPlayback: 0.7,
               minBufferAfterRebuffer: 4.5,
               backBufferDuration: 25,
               maxBufferBytes: 64 * 1024 * 1024,
@@ -1257,7 +1304,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         failedVariantUrlsRef.current.add(failedUri);
         const masterTarget = streamUrlRef.current;
         const prevRestore = qualitySeekRestoreRef.current;
-        const targetH = prevRestore?.targetHeight || parseInt(selectedQualityRef.current, 10) || 0;
+        const failedLbl = manualQualitySwitchRef.current.targetKey || selectedQualityRef.current || 'HD';
+        manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: true };
         qualitySeekRestoreRef.current = {
           masterUrl: masterTarget,
           targetUri: masterTarget,
@@ -1266,12 +1314,31 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           speed: playbackSpeedRef.current || 1.0,
           targetLabel: '',
           isUserAction: false,
-          targetHeight: targetH,
+          targetHeight: 0,
         };
-        if (targetH > 0) {
-          writePlayerProp(player, 'maxResolution', { width: 8192, height: targetH }, listenerGuardRef);
-        }
+        setSelectedQuality('auto');
+        applyPlayerResolutionCaps(player, null, null, listenerGuardRef);
+        onShowToastRef.current?.(`${failedLbl} unavailable — switched back to Auto`);
         setLockedVariantUrl(null);
+        return;
+      }
+
+      if (
+        status === 'error' &&
+        streamUrlRef.current &&
+        manualQualitySwitchRef.current.active &&
+        !manualQualitySwitchRef.current.fallbackDone &&
+        (Date.now() - manualQualitySwitchRef.current.at) < 20_000
+      ) {
+        const failedLbl = manualQualitySwitchRef.current.targetKey || selectedQualityRef.current || 'HD';
+        manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: true };
+        bufferingStartedAtRef.current = Date.now();
+        onShowToastRef.current?.(`${failedLbl} failed to load — switched back to Auto`);
+        applyQualitySelectionRef.current?.('auto', videoQualitiesRef.current, { isUserAction: false });
+        setIsBuffering(true);
+        if (recoverPlaybackInPlaceRef.current) {
+          recoverPlaybackInPlaceRef.current('quality_revert');
+        }
         return;
       }
 
@@ -1306,7 +1373,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
 
         const recentNetSwitch = Date.now() - lastNetTransitionAtRef.current < 8_000;
         const looksHardUnrecoverable =
-          /unknownhost|unable to resolve|failed to connect to.*\[::\]|failed to connect to.*0\.0\.0\.0|econnrefused|err_name_not_resolved|certpathvalidatorexception|trust anchor|sslhandshake|response code:\s*(403|404|410|500|502|503|504)|http\s*(403|404|410|500|502|503|504)/i.test(errMsg);
+          /_upstream_error|http_(?:404|500|502|503|504)|unknownhost|unable to resolve|failed to connect to.*\[::\]|failed to connect to.*0\.0\.0\.0|econnrefused|err_name_not_resolved|certpathvalidatorexception|trust anchor|sslhandshake|response code:\s*(403|404|410|500|502|503|504)|http\s*(403|404|410|500|502|503|504)/i.test(errMsg);
         const looksTransientNet = !looksHardUnrecoverable && /timeout|socket|reset|abort|connection|host|eof|ssl|network|resolve|http/i.test(errMsg);
 
         if (canRecoverInPlace && (recentNetSwitch || looksTransientNet)) {
@@ -1384,6 +1451,9 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           bufferingDebounceTimerRef.current = null;
         }
         if (status === 'readyToPlay') {
+          if (manualQualitySwitchRef.current.active && (Date.now() - manualQualitySwitchRef.current.at) > 500) {
+            manualQualitySwitchRef.current = { active: false, at: 0, targetKey: '', fallbackDone: false };
+          }
           if (!playbackThreadsPinnedRef.current) {
             playbackThreadsPinnedRef.current = true;
             try { getAniPlayNative()?.pinPlaybackThreads?.(); } catch (_) { }
@@ -2487,7 +2557,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
             surfaceType="surfaceView"
             useExoShutter
             nativeControls={false}
-            contentFit={fitMode}
+            contentFit={inPip ? 'contain' : fitMode}
             allowsFullscreen={false}
             allowsPictureInPicture={DEVICE_PIP_SUPPORTED}
             startsPictureInPictureAutomatically={Boolean(DEVICE_PIP_SUPPORTED && !isOffline && !upNextVisible && streamUrl)}

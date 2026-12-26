@@ -1,6 +1,7 @@
 import { DeviceEventEmitter } from 'react-native';
 import { getAniPlayNative } from './nativeHttp.js';
 import { getTitle } from '../api/anilist.js';
+import { normalizeResolutionLabel } from './animeStreamUtils.js';
 
 const STORAGE_KEY = 'aniplay_downloads_v2';
 
@@ -87,8 +88,14 @@ class DownloadManager {
         } catch (_) {}
       }
       if (evt.error) item.error = evt.error;
+      if (typeof evt.statusText === 'string') item.statusText = evt.statusText;
+      if (Number(evt.videoWidth) > 0 || Number(evt.videoHeight) > 0) {
+        const realLabel = normalizeResolutionLabel(Number(evt.videoWidth) || 0, Number(evt.videoHeight) || 0);
+        if (realLabel) item.quality = realLabel;
+      }
 
       if (item.status === 'completed' || item.status === 'error' || item.status === 'cancelled') {
+        item.statusText = '';
         this._lastSavedProgress.delete(evt.taskId);
         if (item.status === 'cancelled') {
           delete this.downloads[evt.taskId];

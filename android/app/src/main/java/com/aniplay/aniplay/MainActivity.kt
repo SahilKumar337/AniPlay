@@ -1,5 +1,6 @@
 package com.aniplay.aniplay
 
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
@@ -7,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.Display
 import android.view.View
 import android.view.ViewGroup
@@ -246,6 +248,25 @@ class MainActivity : ReactActivity() {
   @Volatile
   private var wasInPipMode: Boolean = false
 
+  private fun buildSmoothManualPipParams(): PictureInPictureParams {
+    val builder = PictureInPictureParams.Builder()
+      .setAspectRatio(Rational(16, 9))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      try {
+        builder.setSeamlessResizeEnabled(true)
+      } catch (_: NoSuchMethodError) {
+      } catch (_: Throwable) {}
+    }
+    return builder.build()
+  }
+
+  override fun enterPictureInPictureMode(params: PictureInPictureParams): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      return super.enterPictureInPictureMode(buildSmoothManualPipParams())
+    }
+    return super.enterPictureInPictureMode(params)
+  }
+
   override fun onStart() {
     super.onStart()
     try {
@@ -260,6 +281,7 @@ class MainActivity : ReactActivity() {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     if (isInPictureInPictureMode) {
       wasInPipMode = true
+      try { window.decorView.setBackgroundColor(Color.BLACK) } catch (_: Throwable) {}
     } else if (wasInPipMode) {
       mainHandler.postDelayed({
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && this@MainActivity.isInPictureInPictureMode

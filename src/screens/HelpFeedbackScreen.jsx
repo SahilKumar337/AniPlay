@@ -33,7 +33,7 @@ import AniPlayLogo from '../components/AniPlayLogo.jsx';
 import OfficialDevBadge from '../components/OfficialDevBadge.jsx';
 import { SpringPressable, FloatingCircleButton, SlidingSegmentedPill } from '../components/MotionPrimitives.jsx';
 import { PremiumButton, PremiumPill } from '../components/PremiumUI.jsx';
-import { getThemePalette, hexToRgba, RADIUS, TYPE } from '../constants/theme.js';
+import { getThemePalette, hexToRgba, RADIUS, FONTS, TYPE } from '../constants/theme.js';
 import { haptic } from '../utils/haptics.js';
 import {
   submitHelpFeedback,
@@ -321,25 +321,34 @@ export default function HelpFeedbackScreen() {
                   {message.length}/1500
                 </Text>
               </View>
-              <TextInput
-                value={message}
-                onChangeText={(txt) => {
-                  setMessage(txt);
-                  if (errorText) setErrorText('');
-                }}
-                maxLength={1500}
-                multiline
-                placeholder="Tell me what happened, what didn’t work, or what you’d love to see improved..."
-                placeholderTextColor={theme.textMuted}
+              <View
                 style={[
-                  styles.textArea,
+                  styles.textAreaWrap,
                   {
-                    color: theme.textPrimary,
                     backgroundColor: isDarkMode ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.05)',
                     borderColor: errorText ? theme.danger : theme.border,
                   },
                 ]}
-              />
+              >
+                <TextInput
+                  value={message}
+                  onChangeText={(txt) => {
+                    setMessage(txt);
+                    if (errorText) setErrorText('');
+                  }}
+                  maxLength={1500}
+                  multiline
+                  scrollEnabled
+                  nestedScrollEnabled
+                  textAlign="left"
+                  textAlignVertical="top"
+                  selectionColor={accentColor}
+                  underlineColorAndroid="transparent"
+                  placeholder="Tell me what happened, what didn’t work, or what you’d love to see improved..."
+                  placeholderTextColor={theme.textMuted}
+                  style={[styles.textAreaInput, { color: theme.textPrimary }]}
+                />
+              </View>
 
               <Text style={[styles.label, { color: theme.textSecondary, marginTop: 2 }]}>
                 Contact Handle / Email (Optional)
@@ -348,7 +357,7 @@ export default function HelpFeedbackScreen() {
                 value={contactInfo}
                 onChangeText={setContactInfo}
                 maxLength={100}
-                placeholder="Email, Discord or Telegram if you want follow-up"
+                placeholder="Email, Discord or Telegram"
                 placeholderTextColor={theme.textMuted}
                 style={[
                   styles.input,
@@ -523,11 +532,15 @@ const styles = StyleSheet.create({
   label: { ...TYPE.label },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   input: {
-    ...TYPE.bodyCompact,
+    fontFamily: FONTS.sansRegular,
+    fontSize: 13.5,
+    letterSpacing: 0,
+    includeFontPadding: false,
+    textAlignVertical: 'center',
     borderWidth: 1,
     borderRadius: 12,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: Platform.OS === 'android' ? 9 : 11,
   },
   msgHeaderRow: {
     flexDirection: 'row',
@@ -535,15 +548,25 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginTop: 4,
   },
-  textArea: {
-    ...TYPE.bodyCompact,
-    minHeight: 112,
-    maxHeight: 200,
+  textAreaWrap: {
+    height: 136,
     borderWidth: 1,
     borderRadius: 12,
     paddingHorizontal: 12,
     paddingVertical: 10,
+    overflow: 'hidden',
+  },
+  textAreaInput: {
+    flex: 1,
+    fontFamily: FONTS.sansRegular,
+    fontSize: 13.5,
+    letterSpacing: 0,
+    includeFontPadding: false,
+    padding: 0,
+    margin: 0,
+    textAlign: 'left',
     textAlignVertical: 'top',
+    backgroundColor: 'transparent',
   },
   diagRow: {
     flexDirection: 'row',

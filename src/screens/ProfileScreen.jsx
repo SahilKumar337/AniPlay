@@ -7,6 +7,7 @@ import {
   TextInput,
   ActivityIndicator,
   RefreshControl,
+  Linking,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
@@ -30,6 +31,7 @@ import {
   Share2,
   ShieldCheck,
   LifeBuoy,
+  ExternalLink,
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import {
@@ -877,23 +879,156 @@ export default function ProfileScreen() {
                   : 'About AniPlay'}
             </Text>
           </View>
-          <Text style={[TYPE.body, { color: theme.textSecondary }]}>
-            {activeInfoModal === 'whatsnew'
-              ? 'Media3 ExoPlayer HLS playback with Picture-in-Picture and background audio, muxed MP4 + SRT offline downloads, seamless in-app GitHub release updates, unified cloud sync, and refined 120Hz Android UI.'
-              : activeInfoModal === 'privacy'
-                ? 'Your watchlist, history, and subtitle preferences live locally on your device. Optional cloud sync stores data strictly in your authenticated Supabase account.'
-                : `AniPlay Native v${APP_VERSION} powered by React Native (New Architecture + Hermes), Media3 ExoPlayer, AniList GraphQL, and Supabase.`}
-          </Text>
-          <PremiumButton
-            title="Close"
-            variant="primary"
-            pill
-            size="sm"
-            isDarkMode={isDarkMode}
-            accentColor={accentColor}
-            onPress={() => setInfoModal(null)}
-            style={{ alignSelf: 'flex-end', marginTop: 6 }}
-          />
+          {activeInfoModal === 'about' ? (
+            <>
+              <ScrollView
+                style={{ maxHeight: 380 }}
+                contentContainerStyle={styles.aboutScrollContent}
+                showsVerticalScrollIndicator={false}
+              >
+                <Text style={[TYPE.bodyCompact, { color: theme.textSecondary, fontSize: 13, lineHeight: 19.5 }]}>
+                  AniPlay is an independent, ad-free anime streaming and offline viewing app built for fans who want a clean, fast, distraction-free place to watch.
+                </Text>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>The Story</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    What started as a personal passion project has evolved into AniPlay Native v{APP_VERSION}—rebuilt from the ground up for Android with smooth everyday performance, offline saving, optional cloud sync, and steady improvements driven by real viewer feedback.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>Developer</Text>
+                  <View style={styles.aboutDevRow}>
+                    <Text style={[TYPE.rowTitle, { color: theme.textPrimary, fontSize: 14 }]}>Sahil</Text>
+                    <OfficialDevBadge size="sm" />
+                    <Text style={[TYPE.meta, { color: theme.textMuted }]}>@SahilKumar337</Text>
+                  </View>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    Created, designed, and maintained independently. Have an idea, bug report, or anime request? Reach out directly through Help &amp; Feedback.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <Text style={[TYPE.meta, { color: theme.textMuted, lineHeight: 16.5, fontSize: 11.5 }]}>
+                  AniPlay does not host or upload any media files. Anime information is provided by AniList, and streams are loaded from third-party sources.
+                </Text>
+              </ScrollView>
+
+              <View style={styles.aboutBtnRow}>
+                <PremiumButton
+                  title="GitHub"
+                  variant="secondary"
+                  pill
+                  size="sm"
+                  leftIcon={<ExternalLink size={13} color={theme.textPrimary} />}
+                  isDarkMode={isDarkMode}
+                  accentColor={accentColor}
+                  onPress={() => {
+                    Linking.openURL('https://github.com/SahilKumar337/AniPlay').catch(() => {});
+                  }}
+                />
+                <PremiumButton
+                  title="Close"
+                  variant="primary"
+                  pill
+                  size="sm"
+                  isDarkMode={isDarkMode}
+                  accentColor={accentColor}
+                  onPress={() => setInfoModal(null)}
+                />
+              </View>
+            </>
+          ) : activeInfoModal === 'whatsnew' ? (
+            <>
+              <ScrollView
+                style={{ maxHeight: 380 }}
+                contentContainerStyle={styles.aboutScrollContent}
+                showsVerticalScrollIndicator={false}
+              >
+                <Text style={[TYPE.bodyCompact, { color: theme.textSecondary, fontSize: 13, lineHeight: 19 }]}>
+                  Faster streaming, smarter audio and quality handling, dramatically quicker offline downloads, and UI refinements across the app.
+                </Text>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>Streaming &amp; Servers</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    Clean S1 / S2 / S3 server layout with faster single-request resolving, silent episode prewarming from the details page, native 720p HLS prefetching, and smarter failover.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>Audio &amp; Quality</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    Added an Auto-Select Dub setting, automatic Dub fallback when Sub is unavailable on load, protection against duplicate Japanese audio on Dub streams, removal of broken ghost/trick-play qualities, and safe auto-revert to Auto when a chosen quality stalls or fails.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>Downloads</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    New single-pass MP4 saver directly to Download/AniPlay for much faster saving, exact sync between app and notification progress with live stage labels, real decoded quality labels, and a cleaner Download Episodes sheet.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>Catalog &amp; Auto-Updates</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    Preloaded anime details, lighter per-anime airing snapshots, automatic live episode checks when a newly aired episode is missing from the static cache, and a new Harem filter in Search.
+                  </Text>
+                </View>
+
+                <View style={[styles.aboutDivider, { backgroundColor: theme.border }]} />
+
+                <View style={styles.aboutSection}>
+                  <Text style={[styles.aboutHeading, { color: theme.textPrimary }]}>UI &amp; Bug Fixes</Text>
+                  <Text style={[styles.aboutItem, { color: theme.textSecondary }]}>
+                    Smoother details page and PiP resize animations, audio selector waits until servers are ready, refreshed About AniPlay story page, and fixed multiline typing alignment in Help &amp; Feedback.
+                  </Text>
+                </View>
+              </ScrollView>
+
+              <PremiumButton
+                title="Close"
+                variant="primary"
+                pill
+                size="sm"
+                isDarkMode={isDarkMode}
+                accentColor={accentColor}
+                onPress={() => setInfoModal(null)}
+                style={{ alignSelf: 'flex-end', marginTop: 6 }}
+              />
+            </>
+          ) : (
+            <>
+              <Text style={[TYPE.body, { color: theme.textSecondary }]}>
+                Your watchlist, history, and subtitle preferences live locally on your device. Optional cloud sync stores data strictly in your authenticated Supabase account.
+              </Text>
+              <PremiumButton
+                title="Close"
+                variant="primary"
+                pill
+                size="sm"
+                isDarkMode={isDarkMode}
+                accentColor={accentColor}
+                onPress={() => setInfoModal(null)}
+                style={{ alignSelf: 'flex-end', marginTop: 6 }}
+              />
+            </>
+          )}
         </FrostedModalSurface>
       </FastPopupModal>
 
@@ -1079,4 +1214,11 @@ const styles = StyleSheet.create({
   dialogBtns: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 4 },
   dialogBtn: { paddingHorizontal: 18, paddingVertical: 10, borderRadius: 11 },
   settingSubLabel: { ...TYPE.label },
+  aboutScrollContent: { gap: 11, paddingVertical: 2 },
+  aboutDivider: { height: StyleSheet.hairlineWidth, opacity: 0.7 },
+  aboutSection: { gap: 5 },
+  aboutHeading: { ...TYPE.label, fontSize: 12.5 },
+  aboutDevRow: { flexDirection: 'row', alignItems: 'center', gap: 7, flexWrap: 'wrap' },
+  aboutItem: { ...TYPE.meta, fontSize: 12, lineHeight: 17.5 },
+  aboutBtnRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 10, marginTop: 4 },
 });
