@@ -216,3 +216,96 @@ export function resolveSubtitleFontSize(raw) {
   if (typeof raw === 'number' && !Number.isNaN(raw)) return raw;
   return 17;
 }
+
+// Track VideoPlayer SharedObjects whose lifecycle ended (or failed natively with "already released")
+// so delayed gestures, timers, or bridge events never crash Android JSI during unmount/recreation.
+const releasedPlayers = new WeakSet();
+
+const RELEASED_SHARED_OBJECT_RE =
+  /shared object.*already released|cannot be cast to type class expo\.modules\.video\.player\.VideoPlayer/i;
+
+function isTrackablePlayer(player) {
+  return player != null && (typeof player === 'object' || typeof player === 'function');
+}
+
+export function isReleasedSharedObjectError(err) {
+  if (!err) return false;
+  const msg = typeof err === 'string' ? err : err.message || String(err);
+  return RELEASED_SHARED_OBJECT_RE.test(msg);
+}
+
+export function markPlayerReleased(player) {
+  if (isTrackablePlayer(player)) {
+    releasedPlayers.add(player);
+  }
+}
+
+export function isPlayerReleased(player) {
+  return !isTrackablePlayer(player) || releasedPlayers.has(player);
+}
+
+export function isVideoPlayerAlive(player, guardRef = null) {
+  if (isPlayerReleased(player)) return false;
+  if (guardRef && !guardRef.current) return false;
+  return true;
+}
+
+export function readPlayerProp(player, key, fallback = undefined, guardRef = null) {
+  if (!isVideoPlayerAlive(player, guardRef)) return fallback;
+  try {
+    return player[key];
+  } catch (err) {
+    if (isReleasedSharedObjectError(err)) markPlayerReleased(player);
+    return fallback;
+  }
+}
+
+export function writePlayerProp(player, key, value, guardRef = null) {
+  if (!isVideoPlayerAlive(player, guardRef)) return false;
+  try {
+    player[key] = value;
+    return true;
+  } catch (err) {
+    if (isReleasedSharedObjectError(err)) markPlayerReleased(player);
+    return false;
+  }
+}
+
+export function invokePlayerMethod(player, method, args = [], guardRef = null) {
+  if (!isVideoPlayerAlive(player, guardRef)) {
+    return { ok: false, value: undefined };
+  }
+  try {
+    if (typeof player[method] !== 'function') {
+      return { ok: false, value: undefined };
+    }
+    return { ok: true, value: player[method](...args) };
+  } catch (err) {
+    if (isReleasedSharedObjectError(err)) markPlayerReleased(player);
+    return { ok: false, value: undefined };
+  }
+}
+
+export function seekPlayerSafe(player, targetSec, guardRef = null) {
+  if (!Number.isFinite(targetSec) || targetSec < 0) return false;
+  return writePlayerProp(player, 'currentTime', targetSec, guardRef);
+}
+
+export function addPlayerListenerSafe(player, eventName, listener, guardRef = null) {
+  if (!isVideoPlayerAlive(player, guardRef)) {
+    return { remove() {} };
+  }
+  try {
+    if (typeof player.addListener !== 'function') {
+      return { remove() {} };
+    }
+    const sub = player.addListener(eventName, (...args) => {
+      if (!isVideoPlayerAlive(player, guardRef)) return;
+      listener(...args);
+    });
+    return sub && typeof sub.remove === 'function' ? sub : { remove() {} };
+  } catch (err) {
+    if (isReleasedSharedObjectError(err)) markPlayerReleased(player);
+    return { remove() {} };
+  }
+}

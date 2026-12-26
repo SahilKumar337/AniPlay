@@ -3,11 +3,43 @@ import { Capacitor } from '../utils/nativeHttp.js';
 import { getAniNekoServers, getCachedServers, saveCachedServers, updateCachedEpisodeServer, resolvePlaceholderServer, getServerSortPriority, resolveSingleServer, isDirectStreamUrl, getEpisodeSubtitles, saveEpisodeSubtitles, fetchSubtitlesForEpisode, checkIsAdultAnime, invalidateStreamCache, invalidateServerStreamCache, getPersistedSlug, isCrossEpisodeDuplicate, markStreamUrlDead, isStreamUrlDead, markUrlCooldown, isUrlOnCooldown, markServerCooldown, isServerOnCooldown, clearServerCooldown, rankWorkingServers, filterWorkingServers, prefetchNextEpisode, prefetchM3U8AndFirstSegment } from '../api/stream';
 import { extractWavesDirectStream } from '../api/scrapers';
 import { scrapeEmbedNative, scrapeEmbedDirectly } from '../api/embedScraper';
-import { enrichDubSubtitles, buildAllSubtitleTracks, sortServers, getAiredEpisodeCount, getEpisodeDubAvailability, setEpisodeDubAvailability, saveStoredAnimeDubStatus, checkAnimeDubFromCache, getServerFamily, getCdnHost, isFamilyStreamContaminated } from '../utils/animeStreamUtils';
+import { enrichDubSubtitles, buildAllSubtitleTracks, sortServers, getAiredEpisodeCount, getEpisodeDubAvailability, getEpisodeSubDubHints, setEpisodeDubAvailability, saveStoredAnimeDubStatus, checkAnimeDubFromCache, getServerFamily, getCdnHost, isFamilyStreamContaminated, isExplicitHentaiAnime } from '../utils/animeStreamUtils';
 import { updatePlaybackBufferState, waitForHealthyBuffer, resetPlaybackBufferState } from '../utils/playbackBandwidthGate';
-import { reportSuccessfulPlay, reportCloudStream, reportStreamQoE } from '../utils/slugMapClient';
+import { reportSuccessfulPlay, reportCloudStream, reportStreamQoE, clampVerifiedEpisodeCount, getVerifiedEpisodeCount } from '../utils/slugMapClient';
 import { reportAppEvent } from '../api/adminService.js';
-import { getSessionPreferredServer, setSessionPreferredServer, getSessionPreferredTrack, setSessionPreferredTrack, startWatchingSession } from '../utils/serverSessionManager';
+import { getSessionPreferredServer, setSessionPreferredServer, getSessionPreferredTrack, setSessionPreferredTrack, hasExplicitSessionTrack, startWatchingSession } from '../utils/serverSessionManager';
+
+function resolvePreferredAudioTrack({ anime, epParam, normalizedInitialTrack, settings }) {
+  if (normalizedInitialTrack === 'dub' || normalizedInitialTrack === 'sub') {
+    if (normalizedInitialTrack === 'dub' && getEpisodeDubAvailability(anime?.id, epParam) === false) {
+      return 'sub';
+    }
+    return normalizedInitialTrack;
+  }
+  if (hasExplicitSessionTrack()) {
+    const locked = getSessionPreferredTrack() || 'sub';
+    if (locked === 'dub' && getEpisodeDubAvailability(anime?.id, epParam) === false) {
+      return 'sub';
+    }
+    return locked;
+  }
+  // Pre-known catalog hints (0ms): immediately play DUB when SUB is unavailable,
+  // and skip futile DUB probing on confirmed sub-only shows when Auto-Select DUB is on.
+  const hints = getEpisodeSubDubHints(anime?.id, epParam);
+  if (hints.dubOnly) {
+    return 'dub';
+  }
+  if (settings?.autoSelectDub) {
+    if (hints.subOnly) {
+      return 'sub';
+    }
+    if (getEpisodeDubAvailability(anime?.id, epParam) === false) {
+      return 'sub';
+    }
+    return 'dub';
+  }
+  return 'sub';
+}
 
 export function useAnimeStream({
   anime,
@@ -20,17 +52,12 @@ export function useAnimeStream({
 }) {
   const normalizedInitialTrack =
     initialAudioTrack === 'dub' || initialAudioTrack === 'sub' ? initialAudioTrack : null;
-  const isInitialDubExplicitlyBlocked =
-    normalizedInitialTrack === 'dub' && getEpisodeDubAvailability(anime?.id, epParam) === false;
-  const resolvedInitTrack = normalizedInitialTrack
-    ? (isInitialDubExplicitlyBlocked ? 'sub' : normalizedInitialTrack)
-    : (() => {
-      const lockedTrack = getSessionPreferredTrack() || 'sub';
-      if (lockedTrack === 'dub') {
-        return getEpisodeDubAvailability(anime?.id, epParam) === false ? 'sub' : 'dub';
-      }
-      return 'sub';
-    })();
+  const resolvedInitTrack = resolvePreferredAudioTrack({
+    anime,
+    epParam,
+    normalizedInitialTrack,
+    settings,
+  });
 
   const [servers, setServers] = useState([]);
   const [allSubtitleTracks, setAllSubtitleTracks] = useState([]);
@@ -38,7 +65,7 @@ export function useAnimeStream({
   const [activeName, setActiveName] = useState('');
   const [activeType, setActiveType] = useState(resolvedInitTrack);
   const [audioTrack, setAudioTrack] = useState(() => {
-    setSessionPreferredTrack(resolvedInitTrack);
+    setSessionPreferredTrack(resolvedInitTrack, Boolean(normalizedInitialTrack));
     return resolvedInitTrack;
   });
   const [loadStream, setLoadStream] = useState(false);
@@ -86,8 +113,32 @@ export function useAnimeStream({
   const prefetchedNextKeyRef = useRef('');
   const server1WaitTimerRef = useRef(null);
   const lastFailoverAtRef = useRef(0);
+  const lastFailoverKeyRef = useRef('');
   const failoverAttemptsRef = useRef(0);
-  const stalledHostsRef = useRef(new Set());
+  const stalledHostsRef = useRef(new Map());
+  const isHostStalled = useCallback((host) => {
+    if (!host) return false;
+    const exp = stalledHostsRef.current.get(host);
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      stalledHostsRef.current.delete(host);
+      return false;
+    }
+    return true;
+  }, []);
+  const markHostStalled = useCallback((host, ttlMs = 90_000) => {
+    if (!host) return;
+    stalledHostsRef.current.set(host, Date.now() + ttlMs);
+  }, []);
+  const getBlockedHostsList = useCallback(() => {
+    const now = Date.now();
+    const active = [];
+    for (const [h, exp] of stalledHostsRef.current.entries()) {
+      if (now <= exp) active.push(h);
+      else stalledHostsRef.current.delete(h);
+    }
+    return active;
+  }, []);
   const tokenRefreshHistoryRef = useRef([]);
   const isRefreshingTokenRef = useRef(false);
   const totalEpisodes = totalEps || anime?.episodes || 0;
@@ -95,6 +146,8 @@ export function useAnimeStream({
   useEffect(() => { epParamRef.current = epParam; }, [epParam]);
   const animeRef = useRef(anime);
   useEffect(() => { animeRef.current = anime; }, [anime]);
+  const settingsRef = useRef(settings);
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
   const mountedRef = useRef(true);
 
   const clearAllErrorTimers = useCallback(() => {
@@ -140,6 +193,7 @@ export function useAnimeStream({
     silentRetryCountRef.current = 0; // reset auto-retry counter on episode change
     failoverAttemptsRef.current = 0;
     lastFailoverAtRef.current = 0;
+    lastFailoverKeyRef.current = '';
     stalledHostsRef.current.clear();
     resetPlaybackBufferState();
   }, [epParam, clearAllErrorTimers]);
@@ -304,21 +358,22 @@ export function useAnimeStream({
     if (isNewRouteTrack) {
       lastInitialTrackRef.current = { animeId: nextAnimeId, track: normalizedInitialTrack };
       userSelectedTrackRef.current = false;
-      setSessionPreferredTrack(normalizedInitialTrack);
+      setSessionPreferredTrack(normalizedInitialTrack, true);
     }
 
-    const currentPrefTrack = getSessionPreferredTrack() || 'sub';
-    let finalTrack = currentPrefTrack === 'dub' ? 'dub' : 'sub';
-    if (finalTrack === 'dub') {
-      const isDubAvailable = getEpisodeDubAvailability(anime?.id, epParam);
-      if (isDubAvailable === false) {
-        finalTrack = 'sub';
-      }
-    }
+    const finalTrack = resolvePreferredAudioTrack({
+      anime,
+      epParam,
+      normalizedInitialTrack: isNewRouteTrack ? normalizedInitialTrack : null,
+      settings: settingsRef.current,
+    });
     if (audioTrackRef.current !== finalTrack) {
       setAudioTrackSync(finalTrack);
     }
-  }, [anime, epParam, normalizedInitialTrack, setAudioTrackSync]);
+    if (!hasExplicitSessionTrack() && getSessionPreferredTrack() !== finalTrack) {
+      setSessionPreferredTrack(finalTrack, false);
+    }
+  }, [anime, epParam, normalizedInitialTrack, settings?.autoSelectDub, setAudioTrackSync]);
 
   const subServers = useMemo(() => servers.filter(s => (s.type || 'sub') === 'sub'), [servers]);
   const dubServers = useMemo(() => servers.filter(s => s.type === 'dub'), [servers]);
@@ -601,7 +656,7 @@ export function useAnimeStream({
         setSessionPreferredServer(srv.name);
       }
       if (srvTrack) {
-        setSessionPreferredTrack(srvTrack);
+        setSessionPreferredTrack(srvTrack, true);
       }
       if (srvTrack && srvTrack !== audioTrackRef.current) {
         setAudioTrackSync(srvTrack);
@@ -641,7 +696,7 @@ export function useAnimeStream({
       if (token !== serverSwitchTokenRef.current) return;
       const epCtx = `${anime?.id || ''}_ep${epParam || ''}`;
       const failedHost = getCdnHost(srv.videoUrl);
-      if (failedHost) stalledHostsRef.current.add(failedHost);
+      if (failedHost) markHostStalled(failedHost);
 
       let cdUntil = 0;
       if (srv._hard404) {
@@ -656,7 +711,7 @@ export function useAnimeStream({
         const mirrors = [...srv.mirrors];
         const distinctIdx = mirrors.findIndex(m => {
           const mHost = getCdnHost(m.videoUrl);
-          if (mHost && stalledHostsRef.current.has(mHost)) return false;
+          if (mHost && isHostStalled(mHost)) return false;
           if (m.videoUrl && (isStreamUrlDead(m.videoUrl) || isUrlOnCooldown(m.videoUrl))) return false;
           return true;
         });
@@ -694,7 +749,7 @@ export function useAnimeStream({
         const same = (s.id && srv.id) ? s.id === srv.id : (s.name === srv.name && (s.type || 'sub') === srvTrack);
         if (same) return false;
         const sHost = getCdnHost(s.videoUrl);
-        if (sHost && stalledHostsRef.current.has(sHost)) return false;
+        if (sHost && isHostStalled(sHost)) return false;
         return !isServerOnCooldown(s, epCtx);
       });
 
@@ -712,6 +767,17 @@ export function useAnimeStream({
         inFlightServerRef.current = null;
         setExtracting(true);
         return;
+      }
+      if (!isManual && !isScrapingRef.current && srvTrack === 'sub') {
+        const dubFallbackPool = rankWorkingServers(getTrackServers(serversRef.current.length > 0 ? serversRef.current : listToUse, 'dub'), epCtx);
+        const readyDub = dubFallbackPool.find(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl) && !isServerOnCooldown(s, epCtx));
+        if (readyDub) {
+          console.log(`[useAnimeStream] All SUB servers failed for ep ${epParam}; immediately switching to DUB ("${readyDub.name}").`);
+          audioTrackRef.current = 'dub';
+          setAudioTrack('dub');
+          showToast?.(`Subtitled stream unavailable for Episode ${epParam} — playing Dub`);
+          return selectServer(readyDub, serversRef.current.length > 0 ? serversRef.current : listToUse, false);
+        }
       }
       handleScrapeError();
     };
@@ -767,7 +833,7 @@ export function useAnimeStream({
         ]);
 
         // Directly resolve the selected server with in-flight deduplication
-        const blockedList = !isManual ? Array.from(stalledHostsRef.current) : [];
+        const blockedList = !isManual ? getBlockedHostsList() : [];
         const resolved = await withServerTimeout(
           resolveSingleServer(srv, anime, epParam, {
             bypassCache: Boolean(isManual && wasOnCooldown),
@@ -784,7 +850,7 @@ export function useAnimeStream({
         setExtracting(false);
 
         const resolvedHost = getCdnHost(resolved?.videoUrl);
-        if (!isManual && resolvedHost && stalledHostsRef.current.has(resolvedHost)) {
+        if (!isManual && resolvedHost && isHostStalled(resolvedHost)) {
           console.warn(`[useAnimeStream] Resolved mirror still points to stalled CDN (${resolvedHost}) — advancing to next distinct mirror`);
           inFlightServerRef.current = null;
           tryNextServerOrFail();
@@ -998,12 +1064,6 @@ export function useAnimeStream({
     if (!anime || !epParam) return;
     const fetchKey = `${anime.id}_${epParam}`;
     const isAdult = checkIsAdultAnime(anime);
-    if (isAdult) {
-      setStreamErr('Adult (18+) content is currently disabled in the app.');
-      setLoadStream(false);
-      isScrapingRef.current = false;
-      return;
-    }
 
     // ⚡ Unreleased Guard: Only block when anime status is EXPLICITLY NOT_YET_RELEASED
     // and no episodes have been discovered on servers yet. Never block partial/compact
@@ -1044,7 +1104,7 @@ export function useAnimeStream({
     const isStartInPast = anime.startDate?.year && anime.startDate.year < currentYear;
     const isBogusNextEp1 = nextEp === 1 && (isStartInPast || (anime.episodes && anime.episodes > 1));
 
-    if (isAiring && nextEp && Number(epParam) > nextEp && timeUntil > 3600 && !isBogusNextEp1) {
+    if (isAiring && nextEp && Number(epParam) >= nextEp && timeUntil > 3600 && !isBogusNextEp1) {
       const d = Math.floor(timeUntil / 86400);
       const h = Math.floor((timeUntil % 86400) / 3600);
       const m = Math.floor((timeUntil % 3600) / 60);
@@ -1126,19 +1186,19 @@ export function useAnimeStream({
       activeServerRef.current = null;
       setActiveServer(null);
       setActiveName('');
-      const sessionTrack = getSessionPreferredTrack() || audioTrackRef.current || 'sub';
-      const targetTrack = sessionTrack === 'dub' ? 'dub' : 'sub';
+      const targetTrack = resolvePreferredAudioTrack({
+        anime,
+        epParam,
+        normalizedInitialTrack: null,
+        settings: settingsRef.current,
+      });
       setActiveType(targetTrack);
       activeTypeRef.current = targetTrack;
-      if (false) {
-        // Preserving locked track
-        if (false) {
-          targetTrack = 'sub';
-          showToast?.(`English Dub is unavailable for Episode ${epParam} — auto-switched to Sub`);
-        }
-      }
       audioTrackRef.current = targetTrack;
       setAudioTrack(targetTrack);
+      if (!hasExplicitSessionTrack()) {
+        setSessionPreferredTrack(targetTrack, false);
+      }
 
       // Cleanly reset servers on episode switch — never leak previous episode's servers into this episode!
       serversRef.current = [];
@@ -1160,31 +1220,39 @@ export function useAnimeStream({
 
     const finalizeDubAfterComplete = (list) => {
       if (lastFetchedRef.current !== fetchKey || !Array.isArray(list) || list.length === 0) return;
+      const finalHasSub = list.some(s => !s.isPlaceholder && (s.type || 'sub') === 'sub' && (s.embedUrl || s.videoUrl));
       const finalHasDub = list.some(s => !s.isPlaceholder && s.type === 'dub' && (s.embedUrl || s.videoUrl));
       setEpisodeDubAvailability(anime?.id, epParam, finalHasDub);
-      const sessionTrackPref = getSessionPreferredTrack();
-      if (finalHasDub && sessionTrackPref === 'dub' && !userSelectedServerRef.current) {
+      const wantsDub = hasExplicitSessionTrack()
+        ? getSessionPreferredTrack() === 'dub'
+        : Boolean(settingsRef.current?.autoSelectDub);
+      const pickPreferred = (pool) => {
+        if (!Array.isArray(pool) || pool.length === 0) return null;
+        const prefSetting = (settingsRef.current?.preferredServer || '').toLowerCase();
+        const prefName = preferredServerRef.current;
+        const matched = prefName ? pool.find(s => s.name === prefName) : (
+          prefSetting === 'server2' ? pool.find(s => s.rank === 2 || s.family === 'anihd') :
+            prefSetting === 'server1' ? pool.find(s => s.rank === 1 || s.family === 'waves') : null
+        );
+        return matched || pool[0];
+      };
+
+      if (finalHasDub && wantsDub && !userSelectedServerRef.current) {
         if (audioTrackRef.current !== 'dub') {
-          console.log(`[useAnimeStream] DUB servers arrived for ep ${epParam}! Restoring user's preferred DUB track.`);
+          console.log(`[useAnimeStream] DUB servers arrived for ep ${epParam}! Switching to preferred DUB track.`);
           audioTrackRef.current = 'dub';
           setAudioTrack('dub');
         }
         const playingTrack = (activeServerRef.current?.type || activeTypeRef.current || 'sub').toLowerCase();
         if ((playingTrack !== 'dub' || !activeUrlRef.current) && !inFlightServerRef.current) {
           const dubPool = getTrackServers(list, 'dub');
-          const prefSetting = (settings?.preferredServer || '').toLowerCase();
-          const prefName = preferredServerRef.current;
-          const dubMatch = prefName ? dubPool.find(s => s.name === prefName) : (
-            prefSetting === 'server2' ? dubPool.find(s => s.rank === 2 || s.family === 'anihd') :
-              prefSetting === 'server1' ? dubPool.find(s => s.rank === 1 || s.family === 'waves') : null
-          );
-          const chosenDub = dubMatch || dubPool[0];
+          const chosenDub = pickPreferred(dubPool);
           if (chosenDub) {
             console.log(`[useAnimeStream] Auto-switching playback to DUB server "${chosenDub.name}" for ep ${epParam}.`);
             selectServer(chosenDub, list, false).catch(() => { });
           }
         }
-      } else if (!finalHasDub && (audioTrackRef.current === 'dub' || sessionTrackPref === 'dub') && !userSelectedServerRef.current) {
+      } else if (!finalHasDub && (audioTrackRef.current === 'dub' || wantsDub) && !userSelectedServerRef.current) {
         console.log(`[useAnimeStream] Scrapers finished for ep ${epParam}: No DUB servers found. Auto-switching to SUB.`);
         audioTrackRef.current = 'sub';
         setAudioTrack('sub');
@@ -1192,8 +1260,21 @@ export function useAnimeStream({
         const playingTrack = (activeServerRef.current?.type || activeTypeRef.current || 'sub').toLowerCase();
         if ((playingTrack !== 'sub' || !activeUrlRef.current) && !inFlightServerRef.current) {
           const subPool = getTrackServers(list, 'sub');
-          if (subPool[0]) {
-            selectServer(subPool[0], list, false).catch(() => { });
+          const chosenSub = pickPreferred(subPool);
+          if (chosenSub) {
+            selectServer(chosenSub, list, false).catch(() => { });
+          }
+        }
+      } else if (!finalHasSub && finalHasDub && (audioTrackRef.current || 'sub') === 'sub' && !userSelectedServerRef.current && !activeUrlRef.current) {
+        console.log(`[useAnimeStream] Scrapers finished for ep ${epParam}: No SUB servers found, DUB available. Auto-switching to DUB.`);
+        audioTrackRef.current = 'dub';
+        setAudioTrack('dub');
+        showToast?.(`Subtitled stream unavailable for Episode ${epParam} — auto-switched to Dub`);
+        if (!inFlightServerRef.current) {
+          const dubPool = getTrackServers(list, 'dub');
+          const chosenDub = pickPreferred(dubPool);
+          if (chosenDub) {
+            selectServer(chosenDub, list, false).catch(() => { });
           }
         }
       }
@@ -1254,6 +1335,7 @@ export function useAnimeStream({
 
         let trackServers = getTrackServers(enriched, track);
         const needImmediateDubScrape = track === 'dub' && trackServers.length === 0 && !dubExplicitlyUnavailable;
+        const needImmediateSubScrape = track === 'sub' && trackServers.length === 0 && Boolean(cached?.isPartial);
         if (!trackServers.length && track === 'dub' && !needImmediateDubScrape) {
           const subList = getTrackServers(enriched, 'sub');
           if (subList.length > 0) {
@@ -1261,7 +1343,17 @@ export function useAnimeStream({
             setAudioTrack('sub');
             trackServers = subList;
           }
+        } else if (!trackServers.length && track === 'sub' && !cached?.isPartial) {
+          const dubList = getTrackServers(enriched, 'dub');
+          if (dubList.length > 0) {
+            console.log(`[useAnimeStream] Cached servers for ep ${epParam} have no SUB, DUB available. Auto-switching to DUB.`);
+            audioTrackRef.current = 'dub';
+            setAudioTrack('dub');
+            trackServers = dubList;
+            showToast?.(`Subtitled stream unavailable for Episode ${epParam} — auto-switched to Dub`);
+          }
         }
+        const needImmediateTrackScrape = needImmediateDubScrape || needImmediateSubScrape;
         const prefSetting = (settings?.preferredServer || '').toLowerCase();
         const prefName = preferredServerRef.current;
         const prefMatch = prefName ? trackServers.find(s => s.name === prefName) : (
@@ -1277,7 +1369,7 @@ export function useAnimeStream({
 
         const hasS1 = enriched.some(s => (s.family === 'waves' || (s.name || '').includes('Server 1')) && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
         const hasS2 = enriched.some(s => (s.family === 'anihd' || (s.name || '').includes('Server 2')) && (s.type || 'sub') === (audioTrackRef.current || 'sub'));
-        if (needImmediateDubScrape || cached?.isPartial || !hasS1 || !hasS2) {
+        if (needImmediateTrackScrape || cached?.isPartial || !hasS1 || !hasS2) {
           awaitingBackgroundCompletion = true;
           const runBackgroundRefresh = () => {
             if (lastFetchedRef.current !== fetchKey) {
@@ -1369,7 +1461,7 @@ export function useAnimeStream({
               }
             });
           };
-          if (needImmediateDubScrape) {
+          if (needImmediateTrackScrape) {
             runBackgroundRefresh();
           } else {
             // Defer background enrichment until ExoPlayer forward buffer is healthy (>= 12s) so it never steals startup bandwidth
@@ -1489,14 +1581,38 @@ export function useAnimeStream({
           const track = audioTrackRef.current || 'sub';
           let trackServers = getTrackServers(enriched, track);
           if (!trackServers.length && isAdult) {
-            // Adult anime exclusively features Japanese audio with English subtitles.
-            // If user previously had DUB selected, fallback to available SUB servers immediately.
+            // Most adult anime only have SUB; switch active track pill cleanly to match real server type
+            const fallbackTrack = (enriched[0]?.type || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
+            audioTrackRef.current = fallbackTrack;
+            setAudioTrack(fallbackTrack);
             trackServers = enriched;
           }
           if (!trackServers.length) {
-            // While scrapers are actively running, DO NOT prematurely flip audio track between SUB and DUB!
-            // Wait for remaining scrapers (e.g. Server 2 / AniWaves or Server 1 Dub) to deliver their servers.
-            return;
+            const altTrack = track === 'sub' ? 'dub' : 'sub';
+            const altServers = getTrackServers(enriched, altTrack).filter(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl));
+            const hintsNow = getEpisodeSubDubHints(anime?.id, epParam);
+            const elapsedMs = Date.now() - fetchStartTimeRef.current;
+            const immediateDubFallback =
+              track === 'sub' &&
+              altServers.length > 0 &&
+              (!isScrapingRef.current || hintsNow.dubOnly || elapsedMs >= 1800);
+            const immediateSubFallback =
+              track === 'dub' &&
+              altServers.length > 0 &&
+              (!isScrapingRef.current || (hintsNow.subOnly && anime?.status === 'FINISHED'));
+            if ((immediateDubFallback || immediateSubFallback) && !activeUrlRef.current && !inFlightServerRef.current) {
+              console.log(`[useAnimeStream] ${track.toUpperCase()} unavailable on ep ${epParam} — immediately switching to ${altTrack.toUpperCase()}.`);
+              audioTrackRef.current = altTrack;
+              setAudioTrack(altTrack);
+              trackServers = altServers;
+              showToast?.(
+                altTrack === 'dub'
+                  ? `Subtitled stream unavailable for Episode ${epParam} — playing Dub`
+                  : `English Dub unavailable for Episode ${epParam} — playing Sub`
+              );
+            } else {
+              return;
+            }
           }
           const topServer = trackServers[0];
           const topName = (topServer.name || '').toLowerCase();
@@ -1841,6 +1957,10 @@ export function useAnimeStream({
             setIsScraping(false);
             setStreamErrCode('NO_STREAM_RELEASED');
             setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
+            if (anime?.id && Number(epParam) >= 1 && !isExplicitHentaiAnime(anime)) {
+              clampVerifiedEpisodeCount(anime.id, Number(epParam) - 1, totalEpisodes);
+              getVerifiedEpisodeCount(anime, { airedHint: totalEpisodes, forceFresh: true }).catch(() => { });
+            }
             setExtracting(false);
             setLoadStream(false);
           }, 600);
@@ -1854,6 +1974,21 @@ export function useAnimeStream({
           if (!mountedRef.current || lastFetchedRef.current !== fetchKey || activeUrlRef.current) return;
           inFlightServerRef.current = null; // Unblock any hung server after 10s!
           if (!userSelectedServerRef.current) {
+            const curTrackNow = (audioTrackRef.current || 'sub').toLowerCase();
+            const altTrackNow = curTrackNow === 'sub' ? 'dub' : 'sub';
+            const altPool = getTrackServers(serversRef.current, altTrackNow);
+            if (altPool.length > 0) {
+              console.log(`[useAnimeStream] ${curTrackNow.toUpperCase()} unavailable/timed out on ep ${epParam} — auto-switching to ${altTrackNow.toUpperCase()}.`);
+              audioTrackRef.current = altTrackNow;
+              setAudioTrack(altTrackNow);
+              showToast?.(
+                altTrackNow === 'dub'
+                  ? `Subtitled stream unavailable for Episode ${epParam} — auto-switched to Dub`
+                  : `English Dub unavailable for Episode ${epParam} — auto-switched to Sub`
+              );
+              selectServer(altPool[0], serversRef.current, false).catch(() => { });
+              return;
+            }
             // ⚡ Silent auto-retry: if servers exist but none resolved, retry once automatically
             if (silentRetryCountRef.current < 1 && serversRef.current.length > 0) {
               silentRetryCountRef.current++;
@@ -1880,6 +2015,10 @@ export function useAnimeStream({
             } else {
               setStreamErrCode('NO_STREAM_RELEASED');
               setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
+              if (anime?.id && Number(epParam) >= 1 && !isExplicitHentaiAnime(anime)) {
+                clampVerifiedEpisodeCount(anime.id, Number(epParam) - 1, totalEpisodes);
+                getVerifiedEpisodeCount(anime, { airedHint: totalEpisodes, forceFresh: true }).catch(() => { });
+              }
             }
           }
         }, 10000); // 10s max wait
@@ -1937,10 +2076,19 @@ export function useAnimeStream({
           let trackServers = getTrackServers(finalEnriched, track);
           if (!trackServers.length) {
             const subList = getTrackServers(finalEnriched, 'sub');
-            if (subList.length > 0 && !res?.isPartial) {
+            const dubList = getTrackServers(finalEnriched, 'dub');
+            if (track === 'dub' && subList.length > 0 && !res?.isPartial) {
+              console.log(`[useAnimeStream] No DUB servers found after all scrapers finished. Falling back to SUB.`);
               audioTrackRef.current = 'sub';
               setAudioTrack('sub');
               trackServers = subList;
+              showToast?.(`English Dub is unavailable for Episode ${epParam} — auto-switched to Sub`);
+            } else if (track === 'sub' && dubList.length > 0 && !res?.isPartial) {
+              console.log(`[useAnimeStream] No SUB servers found after all scrapers finished. Falling back to DUB.`);
+              audioTrackRef.current = 'dub';
+              setAudioTrack('dub');
+              trackServers = dubList;
+              showToast?.(`Subtitled stream unavailable for Episode ${epParam} — auto-switched to Dub`);
             } else if (isAdult) {
               trackServers = finalEnriched;
             }
@@ -1952,21 +2100,6 @@ export function useAnimeStream({
               ? trackServers.find(s => s.rank === 1 || s.family === 'waves')
               : null;
           let chosen = prefMatch || (trackServers.length > 0 ? trackServers[0] : null);
-          if (!chosen && finalEnriched.length > 0 && !res?.isPartial) {
-            if (track === 'dub') {
-              // User requested English DUB, but this episode has NO English DUB servers across all scrapers.
-              // Gracefully fallback to SUB servers only if SUB servers exist!
-              const subList = getTrackServers(finalEnriched, 'sub');
-              if (subList.length > 0) {
-                console.log(`[useAnimeStream] No DUB servers found after all scrapers finished. Falling back to SUB.`);
-                chosen = subList[0];
-                audioTrackRef.current = 'sub';
-                setAudioTrack('sub');
-                // Keep sessionTrack locked for subsequent episodes
-                showToast?.(`English Dub is unavailable for Episode ${epParam} — auto-switched to Sub`);
-              }
-            }
-          }
           if (chosen && (chosen.name !== activeName || !activeUrlRef.current)) {
             await selectServer(chosen, finalEnriched, false);
           }
@@ -1990,18 +2123,14 @@ export function useAnimeStream({
       }
     } catch (err) {
       console.error('[useAnimeStream] Error:', err);
-      if (err?.message && (err.message.includes('ADULT_MODE_DISABLED') || err.message.includes('ADULT_CONTENT_DISABLED'))) {
-        setStreamErrCode('ADULT_DISABLED');
-        setStreamErr('Adult (18+) content is currently disabled in the app.');
-        setLoadStream(false);
-        isScrapingRef.current = false;
-        setIsScraping(false);
-        return;
-      }
       if (err?.code === 'NO_STREAM_RELEASED') {
         if (lastFetchedRef.current !== fetchKey || activeUrlRef.current || inFlightServerRef.current || serversRef.current.length > 0) return;
         setStreamErrCode('NO_STREAM_RELEASED');
         setStreamErr('No streaming servers have uploaded this episode or movie yet. Check back soon!');
+        if (anime?.id && Number(epParam) >= 1 && !isExplicitHentaiAnime(anime)) {
+          clampVerifiedEpisodeCount(anime.id, Number(epParam) - 1, totalEpisodes);
+          getVerifiedEpisodeCount(anime, { airedHint: totalEpisodes, forceFresh: true }).catch(() => { });
+        }
         setLoadStream(false);
         setExtracting(false);
         isScrapingRef.current = false;
@@ -2124,25 +2253,37 @@ export function useAnimeStream({
     const curEp = epParamRef.current;
     if (!curAnime || !curEp) return false;
     const now = Date.now();
-    if (now - lastFailoverAtRef.current < 4000) return false;
-    if (failoverAttemptsRef.current >= 3) {
-      showToast?.('Stream connection unstable — try Retry or switch Server');
-      return false;
-    }
-    lastFailoverAtRef.current = now;
-    failoverAttemptsRef.current++;
-
     const curSrv = activeServerRef.current;
     const curUrl = activeUrlRef.current;
     const curTrack = (curSrv?.type || audioTrackRef.current || 'sub').toLowerCase();
     const epCtx = `${curAnime?.id || ''}_ep${curEp || ''}`;
     const curHost = getCdnHost(curUrl);
-    if (curHost) stalledHostsRef.current.add(curHost);
+    const failKey = `${curSrv?.name || ''}__${curHost || curUrl || ''}`;
 
-    let cdUntil = now + 60_000;
-    if (curUrl) markUrlCooldown(curUrl, 60_000);
+    // Only debounce duplicate events for the SAME failing server/host; switch immediately across distinct CDNs
+    if (lastFailoverKeyRef.current === failKey && now - lastFailoverAtRef.current < 1200) return false;
+    if (now - lastFailoverAtRef.current < 350) return false;
+    if (failoverAttemptsRef.current >= 8) {
+      showToast?.('Stream connection unstable — try Retry or switch Server');
+      return false;
+    }
+    lastFailoverAtRef.current = now;
+    lastFailoverKeyRef.current = failKey;
+    failoverAttemptsRef.current++;
+
+    const reasonStr = String(reason || '');
+    const isHard404 = /404|410/i.test(reasonStr);
+    const isTlsOrCertError = /SSLHandshakeException|CertPathValidatorException|Trust anchor|SSLPeerUnverifiedException|PKIX path/i.test(reasonStr);
+
+    if (curHost) markHostStalled(curHost, isTlsOrCertError ? 15 * 60_000 : 90_000);
+
+    let cdUntil = now + (isTlsOrCertError ? 10 * 60_000 : 60_000);
+    if (curUrl) {
+      if (isHard404) markStreamUrlDead(curUrl);
+      else markUrlCooldown(curUrl, isTlsOrCertError ? 10 * 60_000 : 60_000);
+    }
     if (curSrv) {
-      cdUntil = markServerCooldown(curSrv, epCtx, 60_000);
+      cdUntil = markServerCooldown(curSrv, epCtx, isTlsOrCertError ? 10 * 60_000 : 60_000);
       invalidateServerStreamCache(curSrv, curAnime, curEp);
     }
 
@@ -2151,7 +2292,8 @@ export function useAnimeStream({
       // Prefer a mirror from a distinct CDN / endpoint before falling back to alias mirrors (e.g. AniHD-1 sharing nekotube)
       let pickIdx = mirrors.findIndex(m => {
         const mHost = getCdnHost(m.videoUrl);
-        if (mHost && stalledHostsRef.current.has(mHost)) return false;
+        if (isTlsOrCertError && curHost && mHost && mHost === curHost) return false;
+        if (mHost && isHostStalled(mHost)) return false;
         if (m.videoUrl && (isStreamUrlDead(m.videoUrl) || isUrlOnCooldown(m.videoUrl))) return false;
         if ((curSrv.embedUrl || '').includes('/stream/s-2/') && (m.embedUrl || '').includes('/videojs/stream/')) return false;
         return true;
@@ -2159,13 +2301,16 @@ export function useAnimeStream({
       if (pickIdx === -1) {
         pickIdx = mirrors.findIndex(m => {
           const mHost = getCdnHost(m.videoUrl);
-          if (mHost && stalledHostsRef.current.has(mHost)) return false;
+          if (isTlsOrCertError && curHost && mHost && mHost === curHost) return false;
+          if (mHost && isHostStalled(mHost)) return false;
           return !m.videoUrl || (!isStreamUrlDead(m.videoUrl) && !isUrlOnCooldown(m.videoUrl));
         });
       }
       if (pickIdx >= 0) {
         const nextMirror = mirrors.splice(pickIdx, 1)[0];
-        showToast?.(`${curSrv.displayName || curSrv.name} slow — trying backup mirror...`);
+        showToast?.(isTlsOrCertError
+          ? `${curSrv.displayName || curSrv.name} certificate error — switching to verified mirror...`
+          : `${curSrv.displayName || curSrv.name} unstable — trying backup mirror...`);
         const nextMirrorCandidate = {
           ...curSrv,
           ...nextMirror,
@@ -2202,12 +2347,12 @@ export function useAnimeStream({
       const same = curSrv && (s.id && curSrv.id ? s.id === curSrv.id : (s.name === curSrv.name && s.type === curSrv.type));
       if (same) return false;
       const sHost = getCdnHost(s.videoUrl);
-      if (sHost && stalledHostsRef.current.has(sHost)) return false;
+      if (sHost && isHostStalled(sHost)) return false;
       return !isServerOnCooldown(s, epCtx);
-    }) || pool.find(s => !(curSrv && (s.id && curSrv.id ? s.id === curSrv.id : (s.name === curSrv.name && s.type === curSrv.type))));
+    });
 
     if (nextBest) {
-      showToast?.(`${curSrv?.displayName || curSrv?.name || 'Server'} slow — switched to ${nextBest.displayName || nextBest.name}`);
+      showToast?.(`${curSrv?.displayName || curSrv?.name || 'Server'} unstable — switched to ${nextBest.displayName || nextBest.name}`);
       selectServer(nextBest, serversRef.current, false);
       return true;
     }
@@ -2219,10 +2364,10 @@ export function useAnimeStream({
         const same = curSrv && (s.id && curSrv.id ? s.id === curSrv.id : (s.name === curSrv.name && s.type === curSrv.type));
         if (same) return false;
         const sHost = getCdnHost(s.videoUrl);
-        return !(sHost && stalledHostsRef.current.has(sHost));
+        return !(sHost && isHostStalled(sHost));
       });
       if (backupPick) {
-        showToast?.(`${curSrv?.displayName || curSrv?.name || 'Server'} slow — switched to ${backupPick.displayName || backupPick.name}`);
+        showToast?.(`${curSrv?.displayName || curSrv?.name || 'Server'} unstable — switched to ${backupPick.displayName || backupPick.name}`);
         selectServer(backupPick, serversRef.current, false);
         return true;
       }

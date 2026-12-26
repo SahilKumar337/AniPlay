@@ -691,10 +691,11 @@ export async function getPopularThisSeason(page = 1, perPage = 15, signal = null
 }
 
 /* ── Search ────────────────────────────────────────────────────────── */
-export async function searchAnime(search, page = 1, perPage = 20, genres = null, format = null, status = null, sort = 'POPULARITY_DESC', signal = null, force = false) {
+export async function searchAnime(search, page = 1, perPage = 20, genres = null, format = null, status = null, sort = 'POPULARITY_DESC', signal = null, force = false, includeAdult = true) {
+  const allowAdult = Boolean(includeAdult);
   const vars = { p: page, n: perPage };
   const queryParams = ['$p:Int', '$n:Int'];
-  const mediaParams = ['type:ANIME', 'isAdult:false', `sort:${sort}`];
+  const mediaParams = allowAdult ? ['type:ANIME', `sort:${sort}`] : ['type:ANIME', 'isAdult:false', `sort:${sort}`];
 
   if (search) {
     queryParams.push('$s:String');
@@ -718,7 +719,8 @@ export async function searchAnime(search, page = 1, perPage = 20, genres = null,
     'Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy',
     'Horror', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery',
     'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life',
-    'Sports', 'Supernatural', 'Thriller'
+    'Sports', 'Supernatural', 'Thriller',
+    ...(allowAdult ? ['Hentai'] : []),
   ]);
 
   const TAG_NAME_MAP = {
@@ -805,7 +807,7 @@ export async function searchAnime(search, page = 1, perPage = 20, genres = null,
   const ttl = search ? TTL.NORMAL : TTL.STABLE;
   try {
     const d = await gql(q, vars, ttl, force, signal);
-    const isClean = (m) => !m?.isAdult && !(Array.isArray(m?.genres) && m.genres.some(g => typeof g === 'string' && /hentai/i.test(g)));
+    const isClean = (m) => allowAdult || (!m?.isAdult && !(Array.isArray(m?.genres) && m.genres.some(g => typeof g === 'string' && /hentai/i.test(g))));
 
     if (hasHarem) {
       const femaleMedia = d?.female?.media || [];

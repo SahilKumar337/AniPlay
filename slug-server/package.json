@@ -1,0 +1,17 @@
+{
+  "name": "aniplay-slugmap",
+  "version": "1.0.0",
+  "description": "AniPlay anime ID-to-slug mapping server — self-growing, auto-resolving",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute aniplay-slugmap --file=schema.sql",
+    "db:init:remote": "wrangler d1 execute aniplay-slugmap --remote --file=schema.sql",
+    "seed": "node scripts/seed.mjs",
+    "seed:anilist": "node scripts/fetch_all_anilist.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

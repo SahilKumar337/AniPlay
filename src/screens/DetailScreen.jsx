@@ -45,9 +45,18 @@ import {
   getAiredEpisodeCount,
   isAnimeUnreleased,
   shouldCheckPrePlayAvailability,
+  shouldVerifyScraperEpisodes,
+  shouldHoldUntilVerified,
+  readCachedVerifiedEpCount,
+  computeEffectiveEpisodeCount,
   checkAnimeDubFromCache,
 } from '../utils/animeStreamUtils.js';
-import { checkAnimeStreamAvailability, evictLocalCache, getSlugMapping } from '../utils/slugMapClient.js';
+import {
+  checkAnimeStreamAvailability,
+  evictLocalCache,
+  getSlugMapping,
+  getVerifiedEpisodeCount,
+} from '../utils/slugMapClient.js';
 import { downloadManager } from '../utils/DownloadManager.js';
 import { shareAnimeEntry } from '../utils/shareAniPlay.js';
 import { useTransitionSettled } from '../utils/transitionGate.js';
@@ -169,7 +178,7 @@ function formatAiringLabel(nextEp) {
 export default function DetailScreen() {
   const navigation = useNavigation();
   const route = useRoute();
-  const contentReady = useTransitionSettled(navigation, 480);
+  const contentReady = useTransitionSettled(navigation, 200);
   const { id, anime: routeAnime } = route.params || {};
   const {
     width,
@@ -213,7 +222,22 @@ export default function DetailScreen() {
   const [epPage, setEpPage] = useState(0);
   const [streamCheck, setStreamCheck] = useState({ animeId: null, status: null });
   const [checkingRefresh, setCheckingRefresh] = useState(false);
+  const [verifiedEpState, setVerifiedEpState] = useState({
+    animeId: null,
+    count: null,
+    episodes: null,
+    subEpisodes: null,
+    dubEpisodes: null,
+    confident: false,
+    lagging: false,
+    checkedAt: 0,
+    loading: false,
+  });
+  const [verifyWaitTimeoutId, setVerifyWaitTimeoutId] = useState(null);
   const availAbortRef = useRef(0);
+  const verifyAbortRef = useRef(0);
+  const animeObjRef = useRef(anime);
+  animeObjRef.current = anime;
 
   const scrollAnimRef = useAnimatedRef();
   const scrollY = useScrollOffset(scrollAnimRef);
@@ -311,12 +335,160 @@ export default function DetailScreen() {
   }, [anime?.id, anime?.idMal]);
 
   const needsAvailabilityCheck = useMemo(() => shouldCheckPrePlayAvailability(anime), [anime]);
-  const savedEpCount = useMemo(() => {
-    if (!anime?.id) return 0;
-    return (downloadManager.getDownloadsList?.() || []).filter(
+  const needsScraperEpVerify = useMemo(() => shouldVerifyScraperEpisodes(anime), [anime]);
+  const needsHoldUntilVerified = useMemo(() => shouldHoldUntilVerified(anime), [anime]);
+  const officialAiredEps = useMemo(() => getAiredEpisodeCount(anime), [anime]);
+  const savedEpInfo = useMemo(() => {
+    if (!anime?.id) return { count: 0, maxEp: 0, eps: [] };
+    const list = (downloadManager.getDownloadsList?.() || []).filter(
       d => String(d.animeId) === String(anime.id) && d.status === 'completed'
-    ).length;
+    );
+    let maxEp = 0;
+    const epsSet = new Set();
+    for (const d of list) {
+      const n = Number(d.episode) || 0;
+      if (n > 0) epsSet.add(n);
+      if (n > maxEp) maxEp = n;
+    }
+    return { count: list.length, maxEp, eps: Array.from(epsSet) };
   }, [anime?.id, downloadedSet]);
+  const savedEpCount = savedEpInfo.count;
+
+  const runVerifiedEpisodeCheck = useCallback(async (forceFresh = false) => {
+    const curAnime = animeObjRef.current;
+    if (!curAnime?.id || !needsScraperEpVerify) return;
+    const targetId = curAnime.id;
+    const reqId = ++verifyAbortRef.current;
+    if (!forceFresh) {
+      const cachedSync = readCachedVerifiedEpCount(targetId);
+      if (cachedSync && cachedSync.confident && typeof cachedSync.count === 'number') {
+        const hint = Number(cachedSync.airedHint || 0);
+        const cacheAge = Date.now() - Number(cachedSync.checkedAt || 0);
+        const hintMatches = officialAiredEps === 0
+          || cachedSync.count >= officialAiredEps
+          || hint >= officialAiredEps
+          || (hint === 0 && cacheAge <= 2 * 60 * 1000);
+        if (hintMatches) {
+          setVerifiedEpState({
+            animeId: targetId,
+            count: cachedSync.count,
+            episodes: Array.isArray(cachedSync.episodes) ? cachedSync.episodes : null,
+            subEpisodes: Array.isArray(cachedSync.subEpisodes) ? cachedSync.subEpisodes : null,
+            dubEpisodes: Array.isArray(cachedSync.dubEpisodes) ? cachedSync.dubEpisodes : null,
+            confident: true,
+            lagging: Boolean(officialAiredEps > 0 && cachedSync.count < officialAiredEps),
+            checkedAt: cachedSync.checkedAt || Date.now(),
+            loading: false,
+          });
+          return;
+        }
+      }
+    }
+    if (forceFresh) {
+      setVerifyWaitTimeoutId(null);
+      setVerifiedEpState(prev => ({
+        animeId: targetId,
+        count: prev.animeId === targetId ? prev.count : null,
+        episodes: prev.animeId === targetId ? prev.episodes : null,
+        subEpisodes: prev.animeId === targetId ? prev.subEpisodes : null,
+        dubEpisodes: prev.animeId === targetId ? prev.dubEpisodes : null,
+        confident: prev.animeId === targetId ? prev.confident : false,
+        lagging: prev.animeId === targetId ? prev.lagging : false,
+        checkedAt: prev.animeId === targetId ? prev.checkedAt : 0,
+        loading: true,
+      }));
+    }
+    try {
+      const res = await getVerifiedEpisodeCount(curAnime, { airedHint: officialAiredEps, forceFresh });
+      if (verifyAbortRef.current !== reqId) return;
+      if (res?.confident && typeof res.verifiedEpisodes === 'number') {
+        setVerifiedEpState({
+          animeId: targetId,
+          count: res.verifiedEpisodes,
+          episodes: Array.isArray(res.episodes) ? res.episodes : null,
+          subEpisodes: Array.isArray(res.subEpisodes) ? res.subEpisodes : null,
+          dubEpisodes: Array.isArray(res.dubEpisodes) ? res.dubEpisodes : null,
+          confident: true,
+          lagging: Boolean(officialAiredEps > 0 && res.verifiedEpisodes < officialAiredEps),
+          checkedAt: res.checkedAt || Date.now(),
+          loading: false,
+        });
+      } else {
+        setVerifiedEpState(prev => ({ ...prev, animeId: targetId, loading: false }));
+      }
+    } catch {
+      if (verifyAbortRef.current === reqId) {
+        setVerifiedEpState(prev => ({ ...prev, animeId: targetId, loading: false }));
+      }
+    }
+  }, [needsScraperEpVerify, officialAiredEps]);
+
+  useEffect(() => {
+    const curAnime = animeObjRef.current;
+    const targetId = curAnime?.id;
+    if (!targetId || !needsScraperEpVerify) return undefined;
+    const reqId = ++verifyAbortRef.current;
+    const safetyTimer = setTimeout(() => {
+      if (verifyAbortRef.current === reqId) {
+        setVerifyWaitTimeoutId(targetId);
+      }
+    }, 2600);
+
+    getVerifiedEpisodeCount(curAnime, { airedHint: officialAiredEps, forceFresh: false })
+      .then((res) => {
+        if (verifyAbortRef.current !== reqId) return;
+        clearTimeout(safetyTimer);
+        if (res?.confident && typeof res.verifiedEpisodes === 'number') {
+          setVerifiedEpState({
+            animeId: targetId,
+            count: res.verifiedEpisodes,
+            episodes: Array.isArray(res.episodes) ? res.episodes : null,
+            subEpisodes: Array.isArray(res.subEpisodes) ? res.subEpisodes : null,
+            dubEpisodes: Array.isArray(res.dubEpisodes) ? res.dubEpisodes : null,
+            confident: true,
+            lagging: Boolean(officialAiredEps > 0 && res.verifiedEpisodes < officialAiredEps),
+            checkedAt: res.checkedAt || Date.now(),
+            loading: false,
+          });
+        } else {
+          setVerifiedEpState(prev => ({ ...prev, animeId: targetId, loading: false }));
+        }
+      })
+      .catch(() => {
+        if (verifyAbortRef.current === reqId) {
+          clearTimeout(safetyTimer);
+          setVerifiedEpState(prev => ({ ...prev, animeId: targetId, loading: false }));
+        }
+      });
+
+    const onVerifiedEvt = (e) => {
+      const d = e?.detail;
+      if (d && String(d.animeId) === String(targetId) && d.confident && typeof d.count === 'number') {
+        clearTimeout(safetyTimer);
+        setVerifiedEpState({
+          animeId: targetId,
+          count: d.count,
+          episodes: Array.isArray(d.episodes) ? d.episodes : null,
+          subEpisodes: Array.isArray(d.subEpisodes) ? d.subEpisodes : null,
+          dubEpisodes: Array.isArray(d.dubEpisodes) ? d.dubEpisodes : null,
+          confident: true,
+          lagging: Boolean(officialAiredEps > 0 && d.count < officialAiredEps),
+          checkedAt: d.checkedAt || Date.now(),
+          loading: false,
+        });
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('anime:verified_eps', onVerifiedEvt);
+    }
+    return () => {
+      clearTimeout(safetyTimer);
+      verifyAbortRef.current += 1;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('anime:verified_eps', onVerifiedEvt);
+      }
+    };
+  }, [anime?.id, anime?.status, needsScraperEpVerify, officialAiredEps]);
 
   const runAvailabilityCheck = useCallback(async (forceFresh = false) => {
     if (!anime?.id || !needsAvailabilityCheck) return;
@@ -368,14 +540,47 @@ export default function DetailScreen() {
     streamCheck.status === 'unavailable' &&
     savedEpCount === 0
   );
-  const isCheckingAvailability = Boolean(
+  const animeIdForVerify = anime?.id || null;
+  const cachedVerifiedSync = useMemo(() => {
+    if (!animeIdForVerify || !needsScraperEpVerify) return null;
+    const c = readCachedVerifiedEpCount(animeIdForVerify);
+    if (!c || !c.confident || typeof c.count !== 'number') return null;
+    return c;
+  }, [animeIdForVerify, needsScraperEpVerify]);
+
+  const activeVerifiedEpState = (anime?.id && verifiedEpState.animeId === anime.id)
+    ? verifiedEpState
+    : cachedVerifiedSync;
+  const verifyWaitExpired = Boolean(anime?.id && verifyWaitTimeoutId === anime.id);
+  // Never block Play or flash "Episodes (0)" / "Checking Streams..." when aired episodes are already known;
+  // verify/clamp silently from Pages CDN in the background, holding only when officialAiredEps === 0.
+  const isAwaitingEpisodeVerify = Boolean(
     anime?.id &&
-    needsAvailabilityCheck &&
+    needsHoldUntilVerified &&
+    officialAiredEps === 0 &&
     savedEpCount === 0 &&
-    (checkingRefresh || streamCheck.animeId !== anime.id)
+    !verifyWaitExpired &&
+    !activeVerifiedEpState?.confident &&
+    (!activeVerifiedEpState || activeVerifiedEpState.loading !== false)
+  );
+  const isCheckingAvailability = Boolean(
+    (anime?.id &&
+      needsAvailabilityCheck &&
+      savedEpCount === 0 &&
+      (checkingRefresh || streamCheck.animeId !== anime.id)) ||
+    isAwaitingEpisodeVerify
   );
   const isAwaitingInitialAvailScan = Boolean(
-    isCheckingAvailability && streamCheck.status !== 'available'
+    (isCheckingAvailability && streamCheck.status !== 'available') ||
+    isAwaitingEpisodeVerify
+  );
+  const isAwaitingScraperLagZero = Boolean(
+    anime?.id &&
+    needsScraperEpVerify &&
+    savedEpCount === 0 &&
+    officialAiredEps > 0 &&
+    activeVerifiedEpState?.confident &&
+    activeVerifiedEpState.count === 0
   );
 
   const totalEps = useMemo(() => {
@@ -383,17 +588,69 @@ export default function DetailScreen() {
     if (isAnimeUnreleased(anime) || isUnavailableStream || isAwaitingInitialAvailScan) {
       return 0;
     }
-    const aired = getAiredEpisodeCount(anime);
-    return Math.max(1, aired || anime.episodes || 1);
-  }, [anime, isUnavailableStream, isAwaitingInitialAvailScan]);
+    const baseOfficial = officialAiredEps || anime.episodes || 1;
+    return computeEffectiveEpisodeCount({
+      anime,
+      officialAired: baseOfficial,
+      verifiedState: activeVerifiedEpState,
+      downloadedMaxEp: savedEpInfo.maxEp,
+    });
+  }, [anime, isUnavailableStream, isAwaitingInitialAvailScan, officialAiredEps, activeVerifiedEpState, savedEpInfo.maxEp]);
 
-  const allEps = useMemo(() => Array.from({ length: totalEps }, (_, i) => i + 1), [totalEps]);
+  const scraperPendingNotice = useMemo(() => {
+    if (!anime?.id || !needsScraperEpVerify || !activeVerifiedEpState?.confident) return null;
+    if (typeof activeVerifiedEpState.count !== 'number') return null;
+    const baseOfficial = officialAiredEps || anime.episodes || 0;
+    if (baseOfficial <= activeVerifiedEpState.count || activeVerifiedEpState.count <= 0) return null;
+    const nextUnuploaded = activeVerifiedEpState.count + 1;
+    const rangeStr = baseOfficial > nextUnuploaded
+      ? `Episodes ${nextUnuploaded}–${baseOfficial}`
+      : `Episode ${nextUnuploaded}`;
+    const hasReliableOfficialCount = Boolean(
+      (anime.status === 'RELEASING' && Number(anime.nextAiringEpisode?.episode) > 1) ||
+      (anime.status === 'RELEASING' &&
+        anime.nextAiringEpisode?.episode === 1 &&
+        Number(anime.nextAiringEpisode?.airingAt) > 0 &&
+        Number(anime.nextAiringEpisode.airingAt) * 1000 <= Date.now()) ||
+      anime.status === 'FINISHED'
+    );
+    return hasReliableOfficialCount
+      ? `${rangeStr} released officially — awaiting upload on streaming servers.`
+      : `${rangeStr} not available on streaming servers yet — showing ${activeVerifiedEpState.count} playable.`;
+  }, [anime?.id, anime?.status, anime?.nextAiringEpisode, anime?.episodes, needsScraperEpVerify, activeVerifiedEpState, officialAiredEps]);
+
+  const allEps = useMemo(() => {
+    if (totalEps <= 0) return [];
+    const verifiedList = (
+      activeVerifiedEpState?.confident &&
+      Array.isArray(activeVerifiedEpState.episodes) &&
+      activeVerifiedEpState.episodes.length > 0 &&
+      !isAwaitingInitialAvailScan
+    ) ? activeVerifiedEpState.episodes : null;
+    if (!verifiedList) {
+      return Array.from({ length: totalEps }, (_, i) => i + 1);
+    }
+    const set = new Set();
+    for (let i = 0; i < verifiedList.length; i++) {
+      const n = Number(verifiedList[i]);
+      if (Number.isInteger(n) && n >= 1 && n <= totalEps) set.add(n);
+    }
+    for (let i = 0; i < (savedEpInfo.eps?.length || 0); i++) {
+      const n = Number(savedEpInfo.eps[i]);
+      if (Number.isInteger(n) && n >= 1 && n <= totalEps) set.add(n);
+    }
+    if (set.size === 0) {
+      return Array.from({ length: totalEps }, (_, i) => i + 1);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [totalEps, activeVerifiedEpState, isAwaitingInitialAvailScan, savedEpInfo.eps]);
   const watchedEps = useMemo(() => {
     const keys = Object.keys(animeProgress || {});
     return new Set(keys.map(Number).filter(Boolean));
   }, [animeProgress]);
   const recentItem = useMemo(() => recentlyViewed.find(r => String(r.id) === String(anime?.id)), [recentlyViewed, anime?.id]);
-  const resumeEp = recentItem?.lastEp || 1;
+  const rawResumeEp = recentItem?.lastEp || 1;
+  const resumeEp = totalEps > 0 ? Math.min(rawResumeEp, totalEps) : rawResumeEp;
   const resolvedViewMode = epViewMode || (allEps.length <= 24 ? 'list' : 'grid');
   const totalEpPages = Math.max(1, Math.ceil(allEps.length / EPISODES_PER_PAGE));
 
@@ -675,9 +932,11 @@ export default function DetailScreen() {
               ? 'Checking Streams...'
               : totalEps > 0
                 ? (resumeEp > 1 ? `Resume Ep ${resumeEp}` : 'Play')
-                : isUnavailableStream
-                  ? (reminded ? 'Awaiting Release · Alert Set' : 'Not Streaming Yet · Notify')
-                  : (reminded ? 'Coming Soon · Alert Set' : 'Coming Soon · Notify')
+                : isAwaitingScraperLagZero
+                  ? (reminded ? 'Awaiting Upload · Alert Set' : 'Awaiting Server Upload')
+                  : isUnavailableStream
+                    ? (reminded ? 'Awaiting Release · Alert Set' : 'Not Streaming Yet · Notify')
+                    : (reminded ? 'Coming Soon · Alert Set' : 'Coming Soon · Notify')
           }
           variant="primary"
           pill
@@ -779,7 +1038,9 @@ export default function DetailScreen() {
             {[
               anime.format ? anime.format.replace('_', ' ') : 'TV',
               anime.seasonYear || anime.startDate?.year || null,
-              totalEps > 0 ? `${anime.episodes || totalEps} eps` : (isUnavailableStream ? 'Awaiting online release' : (isCheckingAvailability ? 'Checking availability...' : 'Upcoming')),
+              totalEps > 0
+                ? `${totalEps} ${totalEps === 1 ? 'ep' : 'eps'} ready${anime.episodes && anime.episodes > totalEps ? ` / ${anime.episodes}` : ''}`
+                : ((isUnavailableStream || isAwaitingScraperLagZero) ? 'Awaiting online upload' : (isCheckingAvailability ? 'Checking availability...' : 'Upcoming')),
             ].filter(Boolean).join(' · ')}
           </Text>
         </View>
@@ -951,6 +1212,41 @@ export default function DetailScreen() {
             );
           })}
         </ScrollView>
+
+        {activeTab === 'Episodes' && scraperPendingNotice ? (
+          <View
+            style={{
+              marginHorizontal: padH,
+              marginTop: 10,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: theme.border,
+              backgroundColor: theme.cardBg,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Clock size={15} color={accentColor} />
+              <Text style={[TYPE.bodyCompact, { color: theme.textSecondary, flex: 1, fontSize: 12 }]}>
+                {scraperPendingNotice}
+              </Text>
+            </View>
+            <PremiumPill
+              label={activeVerifiedEpState?.loading ? 'Checking...' : 'Check'}
+              active
+              variant="soft"
+              size="sm"
+              isDarkMode={isDarkMode}
+              accentColor={accentColor}
+              onPress={() => runVerifiedEpisodeCheck(true)}
+            />
+          </View>
+        ) : null}
       </View>
     );
   };
@@ -989,24 +1285,31 @@ export default function DetailScreen() {
             </View>
           );
         }
-        if (isUnavailableStream) {
+        if (isUnavailableStream || isAwaitingScraperLagZero) {
           return (
             <View style={{ paddingHorizontal: padH, paddingVertical: 24, minHeight: 224, alignItems: 'center', justifyContent: 'center', gap: 10 }}>
               <Clock size={26} color={theme.textMuted} />
               <Text style={[TYPE.bodyCompact, { color: theme.textPrimary, textAlign: 'center', fontFamily: FONTS.sansBold }]}>
-                {anime?.format === 'MOVIE' ? 'Awaiting Streaming Release' : 'No Streaming Servers Available Yet'}
+                {isAwaitingScraperLagZero
+                  ? 'Awaiting Streaming Server Upload'
+                  : (anime?.format === 'MOVIE' ? 'Awaiting Streaming Release' : 'No Streaming Servers Available Yet')}
               </Text>
               <Text style={[TYPE.bodyCompact, { color: theme.textMuted, textAlign: 'center', maxWidth: 320 }]}>
-                No online source has uploaded this {anime?.format === 'MOVIE' ? 'movie' : 'title'} yet (common for recent theater releases &amp; new announcements).
+                {isAwaitingScraperLagZero
+                  ? 'This episode aired officially, but scraping servers have not uploaded a copy yet. Check back soon or refresh below.'
+                  : `No online source has uploaded this ${anime?.format === 'MOVIE' ? 'movie' : 'title'} yet (common for recent theater releases & new announcements).`}
               </Text>
               <PremiumPill
-                label={checkingRefresh ? 'Checking...' : 'Check Again'}
+                label={(checkingRefresh || activeVerifiedEpState?.loading) ? 'Checking...' : 'Check Again'}
                 active
                 variant="soft"
                 size="sm"
                 isDarkMode={isDarkMode}
                 accentColor={accentColor}
-                onPress={() => runAvailabilityCheck(true)}
+                onPress={() => {
+                  if (needsAvailabilityCheck) runAvailabilityCheck(true);
+                  if (needsScraperEpVerify) runVerifiedEpisodeCheck(true);
+                }}
               />
             </View>
           );
@@ -1108,6 +1411,10 @@ export default function DetailScreen() {
       loading,
       isUnavailableStream,
       isCheckingAvailability,
+      isAwaitingScraperLagZero,
+      scraperPendingNotice,
+      activeVerifiedEpState?.loading,
+      runVerifiedEpisodeCheck,
     ]
   );
 
@@ -1140,8 +1447,11 @@ export default function DetailScreen() {
       characters.length,
       isUnavailableStream,
       isCheckingAvailability,
+      isAwaitingScraperLagZero,
       checkingRefresh,
+      activeVerifiedEpState?.loading,
       runAvailabilityCheck,
+      runVerifiedEpisodeCheck,
     ]
   );
 
@@ -1245,6 +1555,9 @@ export default function DetailScreen() {
                       isMovie: anime?.format === 'MOVIE',
                     }).catch(() => null)
                   );
+                }
+                if (needsScraperEpVerify) {
+                  tasks.push(runVerifiedEpisodeCheck(true));
                 }
                 tasks.push(
                   fetchEpisodeMetadata(anime.id, anime.idMal || null, true)
@@ -1416,7 +1729,11 @@ export default function DetailScreen() {
       <DownloadServerSheet
         data={serverPickerData}
         onClose={() => setServerPickerData(null)}
-        onSelectServer={(srv, all) => startDownload(serverPickerData.episode, srv, all)}
+        onSelectServer={(srv, all, ep) => {
+          const targetEp = ep ?? serverPickerData?.episode;
+          if (!targetEp || !srv) return;
+          startDownload(targetEp, srv, all);
+        }}
       />
 
       <DownloadQualityModal data={qualityPickerData} />

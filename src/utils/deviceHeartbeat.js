@@ -6,8 +6,8 @@ const SLUG_MAP_API = 'https://aniplay-slugmap.skr246357.workers.dev';
 const DEVICE_ID_STORAGE_KEY = 'aniplay_device_id';
 const VALID_DEVICE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 
-const HEARTBEAT_INTERVAL_MS = 4 * 60 * 1000;
-const FOREGROUND_RESUME_GAP_MS = 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 10 * 60 * 1000;
+const FOREGROUND_RESUME_GAP_MS = 5 * 60 * 1000;
 const STATE_COALESCE_MS = 650;
 const PING_TIMEOUT_MS = 3500;
 

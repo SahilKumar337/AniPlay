@@ -160,10 +160,10 @@ export function setSessionDetail(id, anime, markFetched = false) {
   return next;
 }
 
-export function makeBrowseCacheKey({ mode = '', query = '', genres = [], format = null, status = null, sort = 'POPULARITY_DESC' }) {
+export function makeBrowseCacheKey({ mode = '', query = '', genres = [], format = null, status = null, sort = 'POPULARITY_DESC', adult = false }) {
   const normQuery = String(query || '').trim().toLowerCase();
   const normGenres = Array.isArray(genres) ? [...genres].sort().join(',') : '';
-  return `v1|m:${mode || ''}|q:${normQuery}|g:${normGenres}|f:${format || ''}|st:${status || ''}|so:${sort || ''}`;
+  return `v1|m:${mode || ''}|q:${normQuery}|g:${normGenres}|f:${format || ''}|st:${status || ''}|so:${sort || ''}|ad:${adult ? 1 : 0}`;
 }
 
 export function getSessionBrowse(cacheKey) {

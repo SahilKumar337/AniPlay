@@ -38,6 +38,14 @@ import {
   subtitleCueCache,
   SUBTITLE_CACHE_MAX,
   resolveSubtitleFontSize,
+  isPlayerReleased,
+  isVideoPlayerAlive,
+  markPlayerReleased,
+  readPlayerProp,
+  writePlayerProp,
+  invokePlayerMethod,
+  seekPlayerSafe,
+  addPlayerListenerSafe,
 } from './player/playerUtils.js';
 import PlayerGlassSurface from './player/PlayerGlassSurface.jsx';
 import PlayerSubtitleOverlay from './player/PlayerSubtitleOverlay.jsx';
@@ -49,6 +57,19 @@ import PlayerControlsOverlay from './player/PlayerControlsOverlay.jsx';
 
 const DEVICE_PIP_SUPPORTED =
   typeof isPictureInPictureSupported === 'function' ? Boolean(isPictureInPictureSupported()) : false;
+
+function applyPlayerResolutionCaps(targetPlayer, lockedHeight, maxHeight = lockedHeight, guardRef = null) {
+  if (!isVideoPlayerAlive(targetPlayer, guardRef)) return;
+  writePlayerProp(targetPlayer, 'lockedResolutionHeight', lockedHeight > 0 ? lockedHeight : null, guardRef);
+  if (maxHeight !== undefined) {
+    writePlayerProp(
+      targetPlayer,
+      'maxResolution',
+      maxHeight > 0 ? { width: 8192, height: maxHeight } : null,
+      guardRef
+    );
+  }
+}
 
 const AniNativePlayer = React.memo(function AniNativePlayer({
   streamUrl,
@@ -114,6 +135,10 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   if (!clockStoreRef.current) clockStoreRef.current = createPlayerClockStore();
   const clockStore = clockStoreRef.current;
   const videoViewRef = useRef(null);
+  const isComponentActiveRef = useRef(true);
+  const closingRef = useRef(Boolean(closing));
+  closingRef.current = Boolean(closing);
+  const canUsePlayerRef = useRef(false);
   const [fitMode, setFitMode] = useState('contain');
   const [fitToast, setFitToast] = useState(null);
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
@@ -317,21 +342,17 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
 
   useEffect(() => {
     if (!player || !closing) return;
-    try {
-      player.muted = true;
-      player.pause();
-    } catch (_) { }
+    writePlayerProp(player, 'muted', true, isComponentActiveRef);
+    invokePlayerMethod(player, 'pause', [], isComponentActiveRef);
   }, [player, closing]);
 
   // Keep ExoPlayer audio silent whenever the video hasn't rendered its first real frame or is hard-loading
   useEffect(() => {
-    if (!player) return undefined;
+    if (!isVideoPlayerAlive(player, isComponentActiveRef)) return undefined;
     const shouldMuteForLoad = Boolean(closing || !surfaceReady || loading || !streamUrl || waitingFirstFrame || upNextVisible);
-    try {
-      player.muted = shouldMuteForLoad;
-    } catch (_) { }
+    writePlayerProp(player, 'muted', shouldMuteForLoad, isComponentActiveRef);
 
-    if (waitingFirstFrame && streamUrl && !loading && !upNextVisible) {
+    if (waitingFirstFrame && streamUrl && !loading && !upNextVisible && !closing) {
       const isLocalSrc =
         Boolean(isOffline) ||
         streamUrl.startsWith('file://') ||
@@ -340,14 +361,16 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       // Event-driven promotion happens inside subTime/subPlaying; keep only a one-shot safety check.
       const fallbackTimer = setTimeout(() => {
         if (!streamUrlRef.current || loadingRef.current || firstFrameRenderedRef.current) return;
-        try {
-          const liveT = currentTimeRef.current || 0;
-          const readyLocal = isLocalSrc && player.status === 'readyToPlay' && liveT >= 0;
-          const readyNet = player.status === 'readyToPlay' && player.playing && player.videoTrack != null && liveT > 0.25;
-          if (readyLocal || readyNet) {
-            handleFirstFrameRenderRef.current?.();
-          }
-        } catch (_) { }
+        if (!isVideoPlayerAlive(player, canUsePlayerRef)) return;
+        const liveT = currentTimeRef.current || 0;
+        const pStatus = readPlayerProp(player, 'status', null, canUsePlayerRef);
+        const pPlaying = readPlayerProp(player, 'playing', false, canUsePlayerRef);
+        const pTrack = readPlayerProp(player, 'videoTrack', null, canUsePlayerRef);
+        const readyLocal = isLocalSrc && pStatus === 'readyToPlay' && liveT >= 0;
+        const readyNet = pStatus === 'readyToPlay' && pPlaying && pTrack != null && liveT > 0.25;
+        if (readyLocal || readyNet) {
+          handleFirstFrameRenderRef.current?.();
+        }
       }, isLocalSrc ? 160 : 750);
       return () => clearTimeout(fallbackTimer);
     }
@@ -372,29 +395,27 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, []);
 
   const handleFirstFrameRender = useCallback(() => {
-    if (!streamUrlRef.current || loadingRef.current) return;
+    if (!streamUrlRef.current || loadingRef.current || !isVideoPlayerAlive(player, canUsePlayerRef)) return;
     firstFrameRenderedRef.current = true;
     if (qoeSessionRef.current.streamUrl === streamUrlRef.current && qoeSessionRef.current.firstFrameAt <= 0) {
       qoeSessionRef.current.firstFrameAt = Date.now();
     }
-    if (!hasStartedPlaybackRef.current && player) {
+    if (!hasStartedPlaybackRef.current) {
       const targetStart = resumeAppliedRef.current ? (savedResumeTimeRef.current || 0) : 0;
-      const curPos = Number(player.currentTime || 0);
+      const liveCur = readPlayerProp(player, 'currentTime', currentTimeRef.current || 0, canUsePlayerRef);
+      const curPos = Number(liveCur || 0);
       if (Math.abs(curPos - targetStart) > 0.9 && curPos < targetStart + 6) {
-        try {
-          player.currentTime = targetStart;
+        if (seekPlayerSafe(player, targetStart, canUsePlayerRef)) {
           currentTimeRef.current = targetStart;
           clockStore.update({ currentTime: targetStart });
-        } catch (_) { }
+        }
       }
     }
     setWaitingFirstFrame(false);
     setIsBuffering(false);
     isSeekingRef.current = false;
     setIsSeeking(false);
-    try {
-      if (player) player.muted = Boolean(upNextVisibleRef.current);
-    } catch (_) { }
+    writePlayerProp(player, 'muted', Boolean(upNextVisibleRef.current), canUsePlayerRef);
   }, [player, clockStore]);
   handleFirstFrameRenderRef.current = handleFirstFrameRender;
 
@@ -424,7 +445,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
 
   triggerUpNextRef.current = () => {
     if (!hasNextEpisodeRef.current || !onNextEpisodeRef.current) return;
-    try { player?.pause?.(); } catch (_) { }
+    invokePlayerMethod(player, 'pause', [], canUsePlayerRef);
     onPrepareNextEpisodeRef.current?.();
     cancelAnimation(veilOpacity);
     veilOpacity.value = 1;
@@ -549,40 +570,43 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   videoSourceRef.current = videoSource;
 
   const player = useVideoPlayer(videoSource, (p) => {
-    p.loop = false;
-    p.muted = true;
-    p.preservesPitch = true;
+    if (!isComponentActiveRef.current || closingRef.current) return;
+    writePlayerProp(p, 'loop', false, isComponentActiveRef);
+    writePlayerProp(p, 'muted', true, isComponentActiveRef);
+    writePlayerProp(p, 'preservesPitch', true, isComponentActiveRef);
     appliedPitchRef.current = true;
     const initSp = playbackSpeedRef.current
       ? Math.round(Math.min(2.5, Math.max(0.25, Number(playbackSpeedRef.current) || 1.0)) * 100) / 100
       : 1.0;
     if (Math.abs(initSp - 1.0) > 0.005) {
-      try {
-        p.playbackRate = initSp;
-      } catch (_) { }
+      writePlayerProp(p, 'playbackRate', initSp, isComponentActiveRef);
     }
     appliedRateRef.current = initSp;
     appliedBufferBucketRef.current = 'normal';
-    p.timeUpdateEventInterval = 0.25;
-    p.keepScreenOnWhilePlaying = true;
-    p.staysActiveInBackground = false;
-    p.showNowPlayingNotification = false;
-    p.bufferOptions = {
+    writePlayerProp(p, 'timeUpdateEventInterval', 0.25, isComponentActiveRef);
+    writePlayerProp(p, 'keepScreenOnWhilePlaying', true, isComponentActiveRef);
+    writePlayerProp(p, 'staysActiveInBackground', false, isComponentActiveRef);
+    writePlayerProp(p, 'showNowPlayingNotification', false, isComponentActiveRef);
+    writePlayerProp(p, 'bufferOptions', {
       preferredForwardBufferDuration: 50,
       minBufferForPlayback: 1.5,
       minBufferAfterRebuffer: 4.5,
       backBufferDuration: 25,
       maxBufferBytes: 64 * 1024 * 1024,
       prioritizeTimeOverSizeThreshold: true,
-    };
+    }, isComponentActiveRef);
     const initPrefQ = settingsRef.current?.defaultQuality || 'Auto';
     const initPrefH = initPrefQ !== 'Auto' ? parseInt(initPrefQ, 10) : 0;
-    try {
-      p.lockedResolutionHeight = initPrefH > 0 ? initPrefH : null;
-      p.maxResolution = initPrefH > 0 ? { width: 8192, height: initPrefH } : null;
-    } catch (_) { }
-    if (settingsRef.current?.autoPlay !== false) p.play();
+    applyPlayerResolutionCaps(p, initPrefH, initPrefH, isComponentActiveRef);
+    if (settingsRef.current?.autoPlay !== false && !closingRef.current) {
+      invokePlayerMethod(p, 'play', [], isComponentActiveRef);
+    }
   });
+  canUsePlayerRef.current = Boolean(
+    isComponentActiveRef.current &&
+    !closingRef.current &&
+    !isPlayerReleased(player)
+  );
 
   const applyQualitySelection = (qKey, qualitiesList, { isUserAction = false } = {}) => {
     const masterUrl = streamUrlRef.current || '';
@@ -592,18 +616,15 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     const list = Array.isArray(qualitiesList) ? qualitiesList : [];
     const curLive = currentTimeRef.current > 0.5 ? currentTimeRef.current : (savedResumeTimeRef.current || 0);
     const wantPlay = isUserAction
-      ? (player ? (player.playing || isPlayingRef.current) : isPlayingRef.current)
+      ? (isVideoPlayerAlive(player, canUsePlayerRef)
+        ? (readPlayerProp(player, 'playing', isPlayingRef.current, canUsePlayerRef) || isPlayingRef.current)
+        : isPlayingRef.current)
       : (settingsRef.current?.autoPlay !== false);
     const curSpeed = playbackSpeedRef.current || 1.0;
 
     if (qKey === 'auto') {
       setSelectedQuality('auto');
-      if (player) {
-        try {
-          player.maxResolution = null;
-          player.lockedResolutionHeight = null;
-        } catch (_) { }
-      }
+      applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
       if (lockedVariantUrlRef.current && masterUrl) {
         qualitySeekRestoreRef.current = {
           masterUrl,
@@ -618,7 +639,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         setIsBuffering(true);
         setLockedVariantUrl(null);
       } else {
-        const liveSize = player?.videoTrack?.size;
+        const liveSize = readPlayerProp(player, 'videoTrack', null, canUsePlayerRef)?.size;
         const liveLbl = liveSize?.height ? normalizeResolutionLabel(liveSize.width, liveSize.height) : '';
         setActiveVideoRes(liveLbl);
         if (isUserAction) {
@@ -638,9 +659,10 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     const targetH = (normLabel ? parseInt(normLabel, 10) : 0) || best?.height || reqH;
     setSelectedQuality(targetKey);
 
-    if (!player || !masterUrl || masterUrl.startsWith('file://')) return;
+    if (!isVideoPlayerAlive(player, canUsePlayerRef) || !masterUrl || masterUrl.startsWith('file://')) return;
 
-    const nativeTracksCount = Array.isArray(player?.availableVideoTracks) ? player.availableVideoTracks.length : 0;
+    const rawNativeTracks = readPlayerProp(player, 'availableVideoTracks', null, canUsePlayerRef);
+    const nativeTracksCount = Array.isArray(rawNativeTracks) ? rawNativeTracks.length : 0;
     const canDirectVariantLock = Boolean(
       best?.url &&
       !best.hasSeparateAudio &&
@@ -666,9 +688,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         };
         setLockedVariantUrl(null);
       }
-      try {
-        player.lockedResolutionHeight = targetH;
-      } catch (_) { }
+      applyPlayerResolutionCaps(player, targetH, undefined, canUsePlayerRef);
       if (isUserAction) {
         setActiveVideoRes(best?.label || targetKey);
         onShowToastRef.current?.(`Quality: ${best?.label || targetKey}`);
@@ -678,20 +698,14 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
 
     if (canDirectVariantLock) {
       if (activeStreamUrlRef.current === best.url) {
-        try {
-          player.lockedResolutionHeight = null;
-          player.maxResolution = null;
-        } catch (_) { }
+        applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
         setActiveVideoRes(best.label);
         if (isUserAction) {
           onShowToastRef.current?.(`Quality: ${best.label}`);
         }
         return;
       }
-      try {
-        player.lockedResolutionHeight = null;
-        player.maxResolution = null;
-      } catch (_) { }
+      applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
       qualitySeekRestoreRef.current = {
         masterUrl,
         targetUri: best.url,
@@ -721,9 +735,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       setLockedVariantUrl(null);
     }
     if (targetH > 0) {
-      try {
-        player.lockedResolutionHeight = targetH;
-      } catch (_) { }
+      applyPlayerResolutionCaps(player, targetH, undefined, canUsePlayerRef);
       if (isUserAction) {
         setActiveVideoRes(best?.label || targetKey);
         onShowToastRef.current?.(`Quality: ${best?.label || targetKey}`);
@@ -762,11 +774,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       clearTimeout(seekSpinnerTimerRef.current);
       seekSpinnerTimerRef.current = null;
     }
-    if (player) {
-      try {
-        player.muted = true;
-      } catch (_) { }
-    }
+    writePlayerProp(player, 'muted', true, canUsePlayerRef);
     manualQualityUrlRef.current = '';
     qualitySeekRestoreRef.current = null;
     failedVariantUrlsRef.current.clear();
@@ -810,27 +818,19 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       intro: false,
       outro: false,
     };
-    if (player) {
-      try {
-        const prefH = prefQuality !== 'Auto' ? parseInt(prefQuality, 10) : 0;
-        player.lockedResolutionHeight = prefH > 0 ? prefH : null;
-        player.maxResolution = prefH > 0 ? { width: 8192, height: prefH } : null;
-      } catch (_) { }
-    }
+    const prefH = prefQuality !== 'Auto' ? parseInt(prefQuality, 10) : 0;
+    applyPlayerResolutionCaps(player, prefH, prefH, canUsePlayerRef);
   }, [streamUrl, player]);
 
   useEffect(() => {
-    if (!player || !streamUrl || streamUrl.startsWith('file://')) return;
+    if (!isVideoPlayerAlive(player, canUsePlayerRef) || !streamUrl || streamUrl.startsWith('file://')) return;
     if (manualQualityUrlRef.current === streamUrl) return;
     const pref = settings?.defaultQuality || 'Auto';
     if (pref === 'Auto') {
       if (selectedQualityRef.current !== 'auto' || lockedVariantUrlRef.current) {
         applyQualitySelection('auto', videoQualities, { isUserAction: false });
       } else {
-        try {
-          player.lockedResolutionHeight = null;
-          player.maxResolution = null;
-        } catch (_) { }
+        applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
       }
       return;
     }
@@ -840,21 +840,19 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       applyQualitySelection(pref, videoQualities, { isUserAction: false });
     } else {
       setSelectedQuality(pref);
-      try {
-        player.lockedResolutionHeight = prefH;
-        player.maxResolution = { width: 8192, height: prefH };
-      } catch (_) { }
+      applyPlayerResolutionCaps(player, prefH, prefH, canUsePlayerRef);
     }
   }, [streamUrl, videoQualities, player, settings?.defaultQuality]);
 
   const syncAudioLanguageTrack = (p, tracksList, desiredTrack) => {
-    if (!p) return;
+    if (!isVideoPlayerAlive(p, canUsePlayerRef)) return;
+    const fallbackTracks = readPlayerProp(p, 'availableAudioTracks', null, canUsePlayerRef);
     const tracks = Array.isArray(tracksList) && tracksList.length > 0
       ? tracksList
-      : (p.availableAudioTracks || []);
+      : (Array.isArray(fallbackTracks) ? fallbackTracks : []);
     if (tracks.length === 1) {
-      if (!p.audioTrack && tracks[0]) {
-        try { p.audioTrack = tracks[0]; } catch (_) { }
+      if (!readPlayerProp(p, 'audioTrack', null, canUsePlayerRef) && tracks[0]) {
+        writePlayerProp(p, 'audioTrack', tracks[0], canUsePlayerRef);
       }
       return;
     }
@@ -870,10 +868,9 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       return lang === 'ja' || lang === 'jpn' || lang.startsWith('ja-') || lbl.includes('japanese');
     });
 
-    if (target && p.audioTrack?.id !== target.id) {
-      try {
-        p.audioTrack = target;
-      } catch (_) { }
+    const curAudioTrack = readPlayerProp(p, 'audioTrack', null, canUsePlayerRef);
+    if (target && curAudioTrack?.id !== target.id) {
+      writePlayerProp(p, 'audioTrack', target, canUsePlayerRef);
     }
   };
 
@@ -888,7 +885,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       }
       return;
     }
-    const audioCount = player?.availableAudioTracks?.length || 0;
+    const rawAudioTracks = readPlayerProp(player, 'availableAudioTracks', null, canUsePlayerRef);
+    const audioCount = Array.isArray(rawAudioTracks) ? rawAudioTracks.length : 0;
     const sepAudio = hasSeparateAudioRef.current || audioCount > 1;
     if (audioCount > 1) hasSeparateAudioRef.current = true;
 
@@ -1025,9 +1023,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       }
     }, 9_000);
 
-    const nativeTracksCount = Array.isArray(player?.availableVideoTracks)
-      ? player.availableVideoTracks.length
-      : 0;
+    const rawNativeTracks = readPlayerProp(player, 'availableVideoTracks', null, canUsePlayerRef);
+    const nativeTracksCount = Array.isArray(rawNativeTracks) ? rawNativeTracks.length : 0;
     const parsedTiersCount = (videoQualitiesRef.current || []).filter((q) => q.height > 0).length;
     const isSingleVariant = nativeTracksCount === 1 || (parsedTiersCount === 1 && nativeTracksCount <= 1);
     const baseFatalMs = selectedQualityRef.current === 'auto'
@@ -1065,23 +1062,21 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   const applyPlayerSpeedSafe = useCallback(
     (targetPlayer, rawSpeed, { forceRate = false, fromUser = false } = {}) => {
       const safeSp = Math.round(Math.min(2.5, Math.max(0.25, Number(rawSpeed) || 1.0)) * 100) / 100;
-      if (!targetPlayer) return safeSp;
+      if (!isVideoPlayerAlive(targetPlayer, canUsePlayerRef)) return safeSp;
 
       const bucket = safeSp > 1.2 ? `fast_${Math.ceil(safeSp * 2)}` : 'normal';
       if (appliedBufferBucketRef.current !== bucket) {
         appliedBufferBucketRef.current = bucket;
-        try {
-          if (safeSp > 1.2) {
-            targetPlayer.bufferOptions = {
+        const bufferOptions = safeSp > 1.2
+          ? {
               preferredForwardBufferDuration: Math.min(75, Math.round(50 * safeSp)),
               minBufferForPlayback: Math.min(3.5, Math.round(1.5 * safeSp * 10) / 10),
               minBufferAfterRebuffer: Math.min(8.0, Math.round(4.5 * safeSp * 10) / 10),
               backBufferDuration: 25,
               maxBufferBytes: 80 * 1024 * 1024,
               prioritizeTimeOverSizeThreshold: true,
-            };
-          } else {
-            targetPlayer.bufferOptions = {
+            }
+          : {
               preferredForwardBufferDuration: 50,
               minBufferForPlayback: 1.5,
               minBufferAfterRebuffer: 4.5,
@@ -1089,22 +1084,17 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
               maxBufferBytes: 64 * 1024 * 1024,
               prioritizeTimeOverSizeThreshold: true,
             };
-          }
-        } catch (_) { }
+        writePlayerProp(targetPlayer, 'bufferOptions', bufferOptions, canUsePlayerRef);
       }
 
       if (!appliedPitchRef.current) {
         appliedPitchRef.current = true;
-        try {
-          targetPlayer.preservesPitch = true;
-        } catch (_) { }
+        writePlayerProp(targetPlayer, 'preservesPitch', true, canUsePlayerRef);
       }
 
       if (forceRate || Math.abs((appliedRateRef.current || 1.0) - safeSp) > 0.005) {
         appliedRateRef.current = safeSp;
-        try {
-          targetPlayer.playbackRate = safeSp;
-        } catch (_) { }
+        writePlayerProp(targetPlayer, 'playbackRate', safeSp, canUsePlayerRef);
       }
 
       updatePlaybackBufferState({ playbackRate: safeSp });
@@ -1123,7 +1113,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
     (_reason) => {
       const curUrl = streamUrlRef.current;
       const src = videoSourceRef.current;
-      if (!player || !curUrl || curUrl.startsWith('file://') || !src) return false;
+      if (!isVideoPlayerAlive(player, canUsePlayerRef) || !curUrl || curUrl.startsWith('file://') || !src) return false;
       if (inPlaceRecoveryCountRef.current >= 2) return false;
       inPlaceRecoveryCountRef.current += 1;
       lastRecoveryAtRef.current = Date.now();
@@ -1145,12 +1135,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           : (parseInt(selectedQualityRef.current, 10) || 0),
       };
       setIsBuffering(true);
-      try {
-        player.replace(src);
-        return true;
-      } catch (_) {
-        return false;
-      }
+      return invokePlayerMethod(player, 'replace', [src], canUsePlayerRef).ok;
     },
     [player]
   );
@@ -1220,17 +1205,14 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       stallReportedUrlRef.current = '';
 
       if (selectedQualityRef.current === 'auto' && transportChanged) {
-        if (!lockedVariantUrlRef.current && player) {
-          try {
-            player.lockedResolutionHeight = null;
-            player.maxResolution = null;
-          } catch (_) { }
+        if (!lockedVariantUrlRef.current) {
+          applyPlayerResolutionCaps(player, null, null, canUsePlayerRef);
         }
       }
 
       const needsRecover = (
         pendingNetRecoveryRef.current ||
-        (wasDisconnected && player?.status === 'error') ||
+        (wasDisconnected && readPlayerProp(player, 'status', null, canUsePlayerRef) === 'error') ||
         (
           (wasDisconnected || transportChanged) &&
           isBufferingRef.current &&
@@ -1262,8 +1244,14 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, [player]);
 
   useEffect(() => {
-    if (!player) return;
-    const subStatus = player.addListener('statusChange', ({ status, error }) => {
+    if (!isVideoPlayerAlive(player, canUsePlayerRef)) return undefined;
+    let disposed = false;
+    const listenerGuardRef = {
+      get current() {
+        return !disposed && canUsePlayerRef.current;
+      },
+    };
+    const subStatus = addPlayerListenerSafe(player, 'statusChange', ({ status, error }) => {
       if (status === 'error' && lockedVariantUrlRef.current && streamUrlRef.current) {
         const failedUri = lockedVariantUrlRef.current;
         failedVariantUrlsRef.current.add(failedUri);
@@ -1281,7 +1269,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           targetHeight: targetH,
         };
         if (targetH > 0) {
-          try { player.maxResolution = { width: 8192, height: targetH }; } catch (_) { }
+          writePlayerProp(player, 'maxResolution', { width: 8192, height: targetH }, listenerGuardRef);
         }
         setLockedVariantUrl(null);
         return;
@@ -1306,14 +1294,20 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           Boolean(videoSourceRef.current) &&
           inPlaceRecoveryCountRef.current < 2
         );
-        const recentNetSwitch = Date.now() - lastNetTransitionAtRef.current < 8_000;
-        const looksTransientNet = /timeout|socket|reset|abort|connection|host|eof|ssl|network|resolve|http/i.test(errMsg);
-
-        if (canRecoverInPlace && !isNetworkConnectedRef.current) {
+        if (!isNetworkConnectedRef.current) {
           pendingNetRecoveryRef.current = true;
+          if (bufferingDebounceTimerRef.current) {
+            clearTimeout(bufferingDebounceTimerRef.current);
+            bufferingDebounceTimerRef.current = null;
+          }
           setIsBuffering(true);
           return;
         }
+
+        const recentNetSwitch = Date.now() - lastNetTransitionAtRef.current < 8_000;
+        const looksHardUnrecoverable =
+          /unknownhost|unable to resolve|failed to connect to.*\[::\]|failed to connect to.*0\.0\.0\.0|econnrefused|err_name_not_resolved|certpathvalidatorexception|trust anchor|sslhandshake|response code:\s*(403|404|410|500|502|503|504)|http\s*(403|404|410|500|502|503|504)/i.test(errMsg);
+        const looksTransientNet = !looksHardUnrecoverable && /timeout|socket|reset|abort|connection|host|eof|ssl|network|resolve|http/i.test(errMsg);
 
         if (canRecoverInPlace && (recentNetSwitch || looksTransientNet)) {
           pendingNetRecoveryRef.current = false;
@@ -1410,9 +1404,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           const curUrl = streamUrlRef.current || '';
           const isLocalSrc =
             curUrl.startsWith('file://') || curUrl.startsWith('content://') || curUrl.startsWith('/');
+          const pPlayingNow = readPlayerProp(player, 'playing', false, listenerGuardRef);
+          const pTrackNow = readPlayerProp(player, 'videoTrack', null, listenerGuardRef);
           if (
             waitingFirstFrameRef.current &&
-            (isLocalSrc || (player.playing && player.videoTrack != null && (currentTimeRef.current || 0) > 0.25))
+            (isLocalSrc || (pPlayingNow && pTrackNow != null && (currentTimeRef.current || 0) > 0.25))
           ) {
             handleFirstFrameRenderRef.current?.();
           }
@@ -1433,16 +1429,18 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         setIsSeeking(false);
         setIsBuffering(false);
         if (!sourceLoadedAtRef.current) sourceLoadedAtRef.current = Date.now();
-        if (player.availableVideoTracks?.length) {
-          syncQualitiesFromTracks(player.availableVideoTracks);
+        const availVTracks = readPlayerProp(player, 'availableVideoTracks', null, listenerGuardRef);
+        if (availVTracks?.length) {
+          syncQualitiesFromTracks(availVTracks);
         }
-        if (player.availableAudioTracks?.length) {
-          if (player.availableAudioTracks.length > 1) hasSeparateAudioRef.current = true;
-          syncAudioLanguageTrack(player, player.availableAudioTracks, audioTrackPropRef.current);
+        const availATracks = readPlayerProp(player, 'availableAudioTracks', null, listenerGuardRef);
+        if (availATracks?.length) {
+          if (availATracks.length > 1) hasSeparateAudioRef.current = true;
+          syncAudioLanguageTrack(player, availATracks, audioTrackPropRef.current);
         }
 
         const restore = qualitySeekRestoreRef.current;
-        const liveSize = player.videoTrack?.size;
+        const liveSize = readPlayerProp(player, 'videoTrack', null, listenerGuardRef)?.size;
         if (liveSize?.height) {
           const lbl = normalizeResolutionLabel(liveSize.width, liveSize.height);
           if (lbl) setActiveVideoRes(lbl);
@@ -1450,10 +1448,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           setActiveVideoRes(restore.targetLabel);
         }
 
-        if (player.duration > 0 && Math.abs(player.duration - durationRef.current) > 1) {
-          setDuration(player.duration);
-          durationRef.current = player.duration;
-          clockStore.update({ duration: player.duration });
+        const pDur = readPlayerProp(player, 'duration', 0, listenerGuardRef) || 0;
+        if (pDur > 0 && Math.abs(pDur - durationRef.current) > 1) {
+          setDuration(pDur);
+          durationRef.current = pDur;
+          clockStore.update({ duration: pDur });
         }
 
         if (restore && (!restore.targetUri || restore.targetUri === activeStreamUrlRef.current)) {
@@ -1465,21 +1464,21 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
             applyPlayerSpeedSafeRef.current?.(player, restore.speed);
           }
           if (restore.time > 0.5) {
-            try {
-              player.currentTime = restore.time;
+            if (seekPlayerSafe(player, restore.time, listenerGuardRef)) {
               currentTimeRef.current = restore.time;
-              clockStore.update({ currentTime: restore.time, duration: player.duration || durationRef.current });
-            } catch (_) { }
+              clockStore.update({ currentTime: restore.time, duration: pDur || durationRef.current });
+            }
           }
+          const isCurrentlyPlaying = readPlayerProp(player, 'playing', false, listenerGuardRef);
           if (restore.playing) {
             userPausedRef.current = false;
-            if (!player.playing) {
-              try { player.play(); } catch (_) { }
+            if (!isCurrentlyPlaying) {
+              invokePlayerMethod(player, 'play', [], listenerGuardRef);
             }
           } else {
             userPausedRef.current = true;
-            if (player.playing) {
-              try { player.pause(); } catch (_) { }
+            if (isCurrentlyPlaying) {
+              invokePlayerMethod(player, 'pause', [], listenerGuardRef);
             }
           }
           if (restore.isUserAction && restore.targetLabel) {
@@ -1497,24 +1496,23 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         }
 
         const resumeAt = savedResumeTimeRef.current || 0;
-        if (!resumeAppliedRef.current && resumeAt > 2 && player.duration > 15 && resumeAt < player.duration - 10) {
+        if (!resumeAppliedRef.current && resumeAt > 2 && pDur > 15 && resumeAt < pDur - 10) {
           resumeAppliedRef.current = true;
-          try {
-            player.currentTime = resumeAt;
+          if (seekPlayerSafe(player, resumeAt, listenerGuardRef)) {
             currentTimeRef.current = resumeAt;
-            clockStore.update({ currentTime: resumeAt, duration: player.duration || durationRef.current });
-          } catch (_) { }
+            clockStore.update({ currentTime: resumeAt, duration: pDur || durationRef.current });
+          }
         }
         if (!userPausedRef.current && settingsRef.current?.autoPlay !== false) {
           autoPlayedUrlRef.current = streamUrlRef.current;
-          if (!player.playing) {
-            try { player.play(); } catch (_) { }
+          if (!readPlayerProp(player, 'playing', false, listenerGuardRef)) {
+            invokePlayerMethod(player, 'play', [], listenerGuardRef);
           }
         }
       }
-    });
+    }, listenerGuardRef);
 
-    const subSourceLoad = player.addListener('sourceLoad', (payload) => {
+    const subSourceLoad = addPlayerListenerSafe(player, 'sourceLoad', (payload) => {
       if (payload?.availableAudioTracks?.length) {
         if (payload.availableAudioTracks.length > 1) hasSeparateAudioRef.current = true;
         syncAudioLanguageTrack(player, payload.availableAudioTracks, audioTrackPropRef.current);
@@ -1522,26 +1520,27 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       if (payload?.availableVideoTracks?.length) {
         syncQualitiesFromTracks(payload.availableVideoTracks);
       }
-    });
+    }, listenerGuardRef);
 
-    const subAudioTracks = player.addListener('availableAudioTracksChange', (payload) => {
+    const subAudioTracks = addPlayerListenerSafe(player, 'availableAudioTracksChange', (payload) => {
       if (payload?.availableAudioTracks?.length) {
         if (payload.availableAudioTracks.length > 1) hasSeparateAudioRef.current = true;
         syncAudioLanguageTrack(player, payload.availableAudioTracks, audioTrackPropRef.current);
       }
-    });
+    }, listenerGuardRef);
 
-    const subVideoTrack = player.addListener('videoTrackChange', ({ videoTrack }) => {
+    const subVideoTrack = addPlayerListenerSafe(player, 'videoTrackChange', ({ videoTrack }) => {
       if (videoTrack?.size?.height) {
         const lbl = normalizeResolutionLabel(videoTrack.size.width, videoTrack.size.height);
         if (lbl) setActiveVideoRes(lbl);
       }
-      if (player.availableVideoTracks?.length) {
-        syncQualitiesFromTracks(player.availableVideoTracks);
+      const availVTracks = readPlayerProp(player, 'availableVideoTracks', null, listenerGuardRef);
+      if (availVTracks?.length) {
+        syncQualitiesFromTracks(availVTracks);
       }
-    });
+    }, listenerGuardRef);
 
-    const subPlaying = player.addListener('playingChange', ({ isPlaying: playing }) => {
+    const subPlaying = addPlayerListenerSafe(player, 'playingChange', ({ isPlaying: playing }) => {
       setIsPlaying(playing);
       if (playing && waitingFirstFrameRef.current && streamUrlRef.current && !loadingRef.current) {
         const curUrl = streamUrlRef.current || '';
@@ -1549,22 +1548,30 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           curUrl.startsWith('file://') || curUrl.startsWith('content://') || curUrl.startsWith('/');
         if (firstFrameRenderedRef.current) {
           setWaitingFirstFrame(false);
-          try { player.muted = Boolean(upNextVisibleRef.current); } catch (_) { }
+          writePlayerProp(player, 'muted', Boolean(upNextVisibleRef.current), listenerGuardRef);
         } else if (
-          player.status === 'readyToPlay' &&
-          (isLocalSrc || (player.videoTrack != null && (currentTimeRef.current || 0) > 0.25))
+          readPlayerProp(player, 'status', null, listenerGuardRef) === 'readyToPlay' &&
+          (isLocalSrc || (readPlayerProp(player, 'videoTrack', null, listenerGuardRef) != null && (currentTimeRef.current || 0) > 0.25))
         ) {
           handleFirstFrameRenderRef.current?.();
         }
       }
       if (!playing && onProgressRef.current && streamUrlRef.current && currentTimeRef.current > 1.5) {
-        onProgressRef.current(currentTimeRef.current, durationRef.current || player.duration || 0);
+        onProgressRef.current(
+          currentTimeRef.current,
+          durationRef.current || readPlayerProp(player, 'duration', 0, listenerGuardRef) || 0
+        );
       }
-    });
+    }, listenerGuardRef);
 
-    const subTime = player.addListener('timeUpdate', ({ currentTime: t, bufferedPosition }) => {
+    const subTime = addPlayerListenerSafe(player, 'timeUpdate', ({ currentTime: t, bufferedPosition }) => {
       if (seekPreviewTimeRef.current !== null) return;
       const nowMs = Date.now();
+      const pStatus = readPlayerProp(player, 'status', null, listenerGuardRef);
+      const pDurRaw = readPlayerProp(player, 'duration', 0, listenerGuardRef) || 0;
+      const pTrack = readPlayerProp(player, 'videoTrack', null, listenerGuardRef);
+      const pPlaying = readPlayerProp(player, 'playing', false, listenerGuardRef);
+
       // Ignore stale pre-seek ExoPlayer timeUpdate ticks already in flight over the bridge
       if (
         isSeekingRef.current &&
@@ -1581,7 +1588,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           clearTimeout(seekSpinnerTimerRef.current);
           seekSpinnerTimerRef.current = null;
         }
-        if (seekSafetyTimerRef.current && player.status === 'readyToPlay') {
+        if (seekSafetyTimerRef.current && pStatus === 'readyToPlay') {
           clearTimeout(seekSafetyTimerRef.current);
           seekSafetyTimerRef.current = null;
           isSeekingRef.current = false;
@@ -1590,10 +1597,10 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         }
       }
       currentTimeRef.current = t;
-      const curDur = player.duration || durationRef.current || 0;
-      if (player.duration > 0 && Math.abs(player.duration - durationRef.current) > 1) {
-        durationRef.current = player.duration;
-        setDuration(player.duration);
+      const curDur = pDurRaw || durationRef.current || 0;
+      if (pDurRaw > 0 && Math.abs(pDurRaw - durationRef.current) > 1) {
+        durationRef.current = pDurRaw;
+        setDuration(pDurRaw);
       }
       clockStore.update({
         currentTime: t,
@@ -1622,7 +1629,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         }
       }
       if (Math.abs(t - lastAdvancedPosRef.current.time) >= 0.08) {
-        if (isSeekingRef.current && player.status === 'readyToPlay') {
+        if (isSeekingRef.current && pStatus === 'readyToPlay') {
           if (seekSafetyTimerRef.current) {
             clearTimeout(seekSafetyTimerRef.current);
             seekSafetyTimerRef.current = null;
@@ -1646,14 +1653,14 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
           !firstFrameRenderedRef.current &&
           streamUrlRef.current &&
           !loadingRef.current &&
-          player.status === 'readyToPlay' &&
-          (isLocalSrc || (t > 0.25 && player.videoTrack != null))
+          pStatus === 'readyToPlay' &&
+          (isLocalSrc || (t > 0.25 && pTrack != null))
         ) {
           handleFirstFrameRenderRef.current?.();
         }
         if (
           inPlaceRecoveryCountRef.current > 0 &&
-          player.playing &&
+          pPlaying &&
           nowMs - (lastRecoveryAtRef.current || 0) >= 8_000
         ) {
           inPlaceRecoveryCountRef.current = 0;
@@ -1677,12 +1684,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         if (curIntro && !autoSkippedRef.current.intro && t >= curIntro.start + 0.25 && t < curIntro.end - 1.5) {
           autoSkippedRef.current.intro = true;
           const jumpTo = Math.min(curIntro.end, Math.max(0, curDur - 0.5));
-          try {
-            player.currentTime = jumpTo;
+          if (seekPlayerSafe(player, jumpTo, listenerGuardRef)) {
             currentTimeRef.current = jumpTo;
             clockStore.update({ currentTime: jumpTo });
             onShowToastRef.current?.('Skipped Intro');
-          } catch (_) { }
+          }
           return;
         }
         if (curOutro && !autoSkippedRef.current.outro && t >= curOutro.start + 0.25 && t < curOutro.end - 1.5) {
@@ -1696,11 +1702,10 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
             }
           } else {
             const jumpTo = Math.min(curOutro.end, Math.max(0, curDur - 0.5));
-            try {
-              player.currentTime = jumpTo;
+            if (seekPlayerSafe(player, jumpTo, listenerGuardRef)) {
               currentTimeRef.current = jumpTo;
               clockStore.update({ currentTime: jumpTo });
-            } catch (_) { }
+            }
           }
           return;
         }
@@ -1710,11 +1715,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         lastProgressSentRef.current = now;
         onProgressRef.current(t, curDur);
       }
-    });
+    }, listenerGuardRef);
 
-    const subEnd = player.addListener('playToEnd', () => {
+    const subEnd = addPlayerListenerSafe(player, 'playToEnd', () => {
       const url = streamUrlRef.current;
-      const dur = durationRef.current || player.duration || 0;
+      const dur = durationRef.current || readPlayerProp(player, 'duration', 0, listenerGuardRef) || 0;
       const cur = currentTimeRef.current || 0;
       const sinceLoad = Date.now() - (sourceLoadedAtRef.current || 0);
 
@@ -1742,16 +1747,17 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         autoNextFiredUrlRef.current = url;
         triggerUpNextRef.current?.();
       }
-    });
+    }, listenerGuardRef);
 
     return () => {
-      subStatus.remove();
-      subSourceLoad.remove();
-      subAudioTracks.remove();
-      subVideoTrack.remove();
-      subPlaying.remove();
-      subTime.remove();
-      subEnd.remove();
+      disposed = true;
+      try { subStatus.remove(); } catch (_) { }
+      try { subSourceLoad.remove(); } catch (_) { }
+      try { subAudioTracks.remove(); } catch (_) { }
+      try { subVideoTrack.remove(); } catch (_) { }
+      try { subPlaying.remove(); } catch (_) { }
+      try { subTime.remove(); } catch (_) { }
+      try { subEnd.remove(); } catch (_) { }
       if (onProgressRef.current && streamUrlRef.current && currentTimeRef.current > 2) {
         onProgressRef.current(currentTimeRef.current, durationRef.current || 0);
       }
@@ -1759,10 +1765,27 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, [player]);
 
   useEffect(() => {
-    if (player && streamUrl) {
-      syncAudioLanguageTrack(player, player.availableAudioTracks, audioTrack);
+    if (isVideoPlayerAlive(player, canUsePlayerRef) && streamUrl) {
+      const tracks = readPlayerProp(player, 'availableAudioTracks', null, canUsePlayerRef);
+      syncAudioLanguageTrack(player, tracks, audioTrack);
     }
   }, [player, audioTrack, streamUrl]);
+
+  // Mark released/unmounted after preceding [player] effect cleanups run so deferred work never touches freed SharedObjects
+  useEffect(() => {
+    if (!player) return undefined;
+    return () => {
+      markPlayerReleased(player);
+    };
+  }, [player]);
+
+  useEffect(() => {
+    isComponentActiveRef.current = true;
+    return () => {
+      isComponentActiveRef.current = false;
+      canUsePlayerRef.current = false;
+    };
+  }, []);
 
   // Resolve 100% accurate intro & outro intervals once real video duration is loaded
   useEffect(() => {
@@ -1933,24 +1956,23 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, [fitMode, resetHideTimer]);
 
   const togglePlay = useCallback(() => {
-    if (!player) return;
+    if (!isVideoPlayerAlive(player, canUsePlayerRef)) return;
     haptic.light();
     if (isPlaying) {
       userPausedRef.current = true;
       bufferingStartedAtRef.current = 0;
-      player.pause();
+      invokePlayerMethod(player, 'pause', [], canUsePlayerRef);
     } else {
       userPausedRef.current = false;
-      const dur = durationRef.current || player.duration || 0;
+      const dur = durationRef.current || readPlayerProp(player, 'duration', 0, canUsePlayerRef) || 0;
       const cur = currentTimeRef.current || 0;
       if (dur > 10 && cur >= dur - 2) {
-        try {
-          player.currentTime = 0;
+        if (seekPlayerSafe(player, 0, canUsePlayerRef)) {
           currentTimeRef.current = 0;
           clockStore.update({ currentTime: 0 });
-        } catch (_) { }
+        }
       }
-      player.play();
+      invokePlayerMethod(player, 'play', [], canUsePlayerRef);
     }
     resetHideTimer();
   }, [player, isPlaying, clockStore, resetHideTimer]);
@@ -1979,24 +2001,22 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
         }
         isSeekingRef.current = false;
         setIsSeeking(false);
-        if (player?.status === 'readyToPlay') setIsBuffering(false);
+        if (readPlayerProp(player, 'status', null, canUsePlayerRef) === 'readyToPlay') setIsBuffering(false);
       }, 2400);
     },
     [player]
   );
 
   const skipBy = useCallback((delta, displayTotal = delta) => {
-    if (!player) return;
-    haptic.selection();
+    if (!isVideoPlayerAlive(player, canUsePlayerRef)) return;
     const next = Math.max(0, Math.min(durationRef.current || currentTimeRef.current + 999, currentTimeRef.current + delta));
+    if (!seekPlayerSafe(player, next, canUsePlayerRef)) return;
+    haptic.selection();
     beginSeekState(next);
-    player.currentTime = next;
     currentTimeRef.current = next;
     clockStore.update({ currentTime: next });
-    if (!userPausedRef.current) {
-      try {
-        if (!player.playing) player.play();
-      } catch (_) { }
+    if (!userPausedRef.current && !readPlayerProp(player, 'playing', false, canUsePlayerRef)) {
+      invokePlayerMethod(player, 'play', [], canUsePlayerRef);
     }
     setDoubleTapFeedback({
       side: delta < 0 ? 'left' : 'right',
@@ -2247,15 +2267,12 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       const target = pct * dur;
       seekPreviewTimeRef.current = null;
       clockStore.update({ seekPreviewTime: null });
-      if (player && dur > 0) {
+      if (dur > 0 && seekPlayerSafe(player, target, canUsePlayerRef)) {
         beginSeekState(target);
-        player.currentTime = target;
         currentTimeRef.current = target;
         clockStore.update({ currentTime: target });
-        if (!userPausedRef.current) {
-          try {
-            if (!player.playing) player.play();
-          } catch (_) { }
+        if (!userPausedRef.current && !readPlayerProp(player, 'playing', false, canUsePlayerRef)) {
+          invokePlayerMethod(player, 'play', [], canUsePlayerRef);
         }
         if (onProgressRef.current && streamUrlRef.current && target > 1.5) {
           onProgressRef.current(target, dur);
@@ -2289,8 +2306,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, [skipTimes?.outro, duration]);
 
   const handleSkipSegment = useCallback((seg) => {
-    if (!seg || !player) return;
-    const dur = durationRef.current || player.duration || 0;
+    if (!seg || !isVideoPlayerAlive(player, canUsePlayerRef)) return;
+    const dur = durationRef.current || readPlayerProp(player, 'duration', 0, canUsePlayerRef) || 0;
     const epKey = `${animeInfoRef.current?.id || '0'}_${episodeRef.current || '0'}`;
     if (autoSkippedRef.current.key !== epKey) {
       autoSkippedRef.current = { key: epKey, intro: false, outro: false };
@@ -2307,14 +2324,13 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       return;
     }
     const target = dur > 5 ? Math.min(seg.end, Math.max(0, dur - 0.5)) : seg.end;
-    try {
-      player.currentTime = target;
+    if (seekPlayerSafe(player, target, canUsePlayerRef)) {
       currentTimeRef.current = target;
       clockStore.update({ currentTime: target });
       if (onProgressRef.current && streamUrlRef.current && target > 1.5) {
         onProgressRef.current(target, dur);
       }
-    } catch (_) { }
+    }
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => {
       setControlsVisible(false);
@@ -2371,13 +2387,13 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   }, []);
 
   const handleEnterPiP = useCallback(() => {
-    if (!videoViewRef.current?.startPictureInPicture) return;
+    if (!isVideoPlayerAlive(player, canUsePlayerRef) || !videoViewRef.current?.startPictureInPicture) return;
     haptic.selection();
     setControlsVisible(false);
     videoViewRef.current.startPictureInPicture().catch(() => {
       onShowToastRef.current?.('Picture-in-Picture unavailable');
     });
-  }, []);
+  }, [player]);
 
   const handleOpenPanel = useCallback(
     (mode) => {
@@ -2447,6 +2463,8 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
   const upNextStageW = Math.max(240, boxSize.width || effViewportW || 360);
   const upNextStageH = Math.max(160, boxSize.height || effViewportH || 220);
 
+  const safeVideoViewPlayer = isVideoPlayerAlive(player, canUsePlayerRef) ? player : null;
+
   return (
     <View
       style={styles.root}
@@ -2460,11 +2478,11 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
       }}
     >
       {/* Layer 1: Native Hardware SurfaceView Overlay (delayed slightly across open/close transitions so zero black hole tears) */}
-      {player && surfaceReady && !closing ? (
+      {safeVideoViewPlayer && surfaceReady && !closing ? (
         <View collapsable={false} style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }]}>
           <VideoView
             ref={videoViewRef}
-            player={player}
+            player={safeVideoViewPlayer}
             style={StyleSheet.absoluteFill}
             surfaceType="surfaceView"
             useExoShutter
@@ -2500,7 +2518,7 @@ const AniNativePlayer = React.memo(function AniNativePlayer({
                   isPlayingRef.current = false;
                   setIsPlaying(false);
                   clockStore.update({ isPlaying: false });
-                  try { player?.pause(); } catch (_) { }
+                  invokePlayerMethod(player, 'pause', [], isComponentActiveRef);
                 }
               }, 140);
             }}

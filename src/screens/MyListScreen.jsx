@@ -28,6 +28,7 @@ import {
 } from '../context/AppContext.jsx';
 import { useResponsiveLayout } from '../utils/responsive.js';
 import { getTitle, getCover } from '../api/anilist.js';
+import { getVerifiedDisplayEpisodeCount } from '../utils/animeStreamUtils.js';
 import AppTopBar from '../components/AppTopBar.jsx';
 import {
   SpringPressable,
@@ -85,7 +86,7 @@ const MyListPosterCard = React.memo(function MyListPosterCard({
   const stMeta = isInList ? STATUS_META[status] : { short: 'Favorite', color: '#f43f5e' };
   const pMap = useAnimeProgress(item.id) || {};
   const watchedCount = Object.values(pMap).filter((p) => p?.completed || (p?.time && p?.time > 30)).length;
-  const totalEps = item.episodes || 0;
+  const totalEps = getVerifiedDisplayEpisodeCount(item) || 0;
   const pct = totalEps > 0 ? Math.min(100, Math.round((watchedCount / totalEps) * 100)) : 0;
 
   return (

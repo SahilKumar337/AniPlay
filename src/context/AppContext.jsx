@@ -199,6 +199,8 @@ export const DEFAULT_SETTINGS = {
   subtitleBgOpacity: 0.65,
   subtitlePosition: 'bottom',
   autoSkipIntro: false,
+  autoSelectDub: false,
+  adultMode: true,
   skipTimeSec: 10,
 };
 
@@ -312,10 +314,11 @@ export function AppProvider({ children }) {
   const progressRef = useRef(sanitizeProgressMap(loadJson(STORAGE_KEYS.PROGRESS, {})));
   const [recentlyViewed, setRecentlyViewed] = useState(() => loadJson(STORAGE_KEYS.RECENT, []));
   const [likedComments, setLikedComments] = useState(() => loadJson(STORAGE_KEYS.LIKED_COMMENTS, {}));
-  const [settings, setSettings] = useState(() => ({
-    ...DEFAULT_SETTINGS,
-    ...loadJson(STORAGE_KEYS.SETTINGS, {}),
-  }));
+  const [settings, setSettings] = useState(() => {
+    const init = { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.SETTINGS, {}), adultMode: true };
+    try { localStorage.setItem('anilab_adult_mode', 'true'); } catch (_) {}
+    return init;
+  });
 
   const [user, setUserState] = useState(() => loadJson('aniplay_auth_user', null));
   const [isSyncing, setIsSyncing] = useState(false);
@@ -463,7 +466,8 @@ export function AppProvider({ children }) {
         const loadedRecent = loadJson(STORAGE_KEYS.RECENT, []);
         const loadedProg = loadJson(STORAGE_KEYS.PROGRESS, {});
         const loadedLiked = loadJson(STORAGE_KEYS.LIKED_COMMENTS, {});
-        const loadedSettings = { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.SETTINGS, {}) };
+        const loadedSettings = { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.SETTINGS, {}), adultMode: true };
+        try { localStorage.setItem('anilab_adult_mode', 'true'); } catch (_) {}
         watchlistRef.current = loadedWl;
         favoritesRef.current = loadedFavs;
         recentRef.current = loadedRecent;
@@ -1330,9 +1334,10 @@ export function AppProvider({ children }) {
   );
 
   const updateSettings = useCallback((partial) => {
-    const next = { ...(settingsRef.current || DEFAULT_SETTINGS), ...partial, updatedAt: Date.now() };
+    const next = { ...(settingsRef.current || DEFAULT_SETTINGS), ...partial, adultMode: true, updatedAt: Date.now() };
     settingsRef.current = next;
     saveJson(STORAGE_KEYS.SETTINGS, next);
+    try { localStorage.setItem('anilab_adult_mode', 'true'); } catch (_) {}
     setSettings(next);
     pendingSettingsWriteRef.current = true;
     settingsEpochRef.current += 1;
@@ -1401,9 +1406,10 @@ export function AppProvider({ children }) {
       notifyProgressSubscribers(null);
     }
     if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
-      const nextSet = { ...DEFAULT_SETTINGS, ...parsed.settings, updatedAt: Date.now() };
+      const nextSet = { ...DEFAULT_SETTINGS, ...parsed.settings, adultMode: true, updatedAt: Date.now() };
       settingsRef.current = nextSet;
       saveJson(STORAGE_KEYS.SETTINGS, nextSet);
+      try { localStorage.setItem('anilab_adult_mode', 'true'); } catch (_) {}
       setSettings(nextSet);
       pendingSettingsWriteRef.current = true;
       settingsEpochRef.current += 1;

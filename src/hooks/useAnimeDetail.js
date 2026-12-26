@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { getAnimeDetail } from '../api/anilist.js';
-import { getDetailCache, saveDetailCache, getDetailCacheAgeLabel } from '../utils/cache.js';
+import { getDetailCache, saveDetailCache, getDetailCacheAgeLabel, getDetailCacheTimestamp } from '../utils/cache.js';
 import { ensureStorageKeyHydrated } from '../utils/rnPolyfills.js';
+import { fetchStaticAnimeDetail } from '../utils/staticCatalog.js';
 import {
   getSessionDetail,
   hasSessionDetailFetched,
@@ -14,6 +15,32 @@ export function isFullAnime(item) {
     item.characters !== undefined &&
     (item.status || typeof item.episodes === 'number')
   );
+}
+
+/**
+ * Merges a freshly fetched list/schedule stub onto cached detail without losing
+ * rich detail arrays (`characters`, `relations`, `recommendations`, `description`),
+ * while ensuring live airing status, episode total, and countdown stay up to date.
+ */
+export function mergeStubAndHydrated(stub, hydrated) {
+  if (!hydrated) return stub || null;
+  if (!stub) return hydrated;
+  const merged = { ...stub, ...hydrated };
+  if (stub.status) merged.status = stub.status;
+  if (typeof stub.episodes === 'number' && stub.episodes > 0) {
+    merged.episodes = stub.episodes;
+  }
+  if (stub.nextAiringEpisode !== undefined) {
+    if (stub.nextAiringEpisode?.episode) {
+      merged.nextAiringEpisode = stub.nextAiringEpisode;
+    } else if (stub.status === 'FINISHED' || stub.status === 'CANCELLED') {
+      merged.nextAiringEpisode = null;
+    }
+  }
+  if (typeof stub.averageScore === 'number' && stub.averageScore > 0) {
+    merged.averageScore = stub.averageScore;
+  }
+  return merged;
 }
 
 export function useAnimeDetail(id, routeAnime = null, { deferFetch = false } = {}) {
@@ -41,12 +68,12 @@ export function useAnimeDetail(id, routeAnime = null, { deferFetch = false } = {
 
   const initialAnime = (() => {
     if (alreadyCachedFull) {
-      return stateAnime ? { ...stateAnime, ...cached } : cached;
+      return mergeStubAndHydrated(stateAnime, cached);
     }
     if (isFullAnime(stateAnime)) {
       return cached ? { ...cached, ...stateAnime } : stateAnime;
     }
-    return cached ? { ...stateAnime, ...cached } : (stateAnime || null);
+    return cached ? mergeStubAndHydrated(stateAnime, cached) : (stateAnime || null);
   })();
 
   const [anime, setAnime] = useState(initialAnime);
@@ -68,7 +95,13 @@ export function useAnimeDetail(id, routeAnime = null, { deferFetch = false } = {
     }
     setError(null);
     try {
-      const data = await getAnimeDetail(id, force, ctrl.signal);
+      let data = null;
+      if (!force) {
+        data = await fetchStaticAnimeDetail(id, ctrl.signal).catch(() => null);
+      }
+      if (!data) {
+        data = await getAnimeDetail(id, force, ctrl.signal);
+      }
       if (ctrl.signal.aborted) return null;
       if (mountedRef.current && data) {
         const merged = setSessionDetail(id, data, true);
@@ -123,11 +156,33 @@ export function useAnimeDetail(id, routeAnime = null, { deferFetch = false } = {
 
       if (hasFullCached) {
         const hydrated = setSessionDetail(id, currentCache, true);
+        const merged = mergeStubAndHydrated(stub, hydrated);
         if (!cancelled) {
-          setAnime(stub ? { ...stub, ...hydrated } : hydrated);
+          setAnime(merged);
           setCacheAgeLabel(getDetailCacheAgeLabel(id));
           setLoading(false);
           setError(null);
+        }
+        // Silently revalidate stale caches or airing/upcoming shows once per app session
+        if (!deferFetch && !hasSessionDetailFetched(id)) {
+          const cachedTs = getDetailCacheTimestamp(id);
+          const ageMs = cachedTs > 0 ? Math.max(0, Date.now() - cachedTs) : Infinity;
+          const st = String(merged?.status || '').toUpperCase();
+          const isOngoing = st === 'RELEASING' || st === 'NOT_YET_RELEASED' || st === 'HIATUS';
+          const nextEpExpired = Boolean(
+            merged?.nextAiringEpisode?.airingAt && merged.nextAiringEpisode.airingAt * 1000 <= Date.now()
+          );
+          const stubHasUpdatedStats = Boolean(
+            stub && (
+              (stub.status && stub.status !== hydrated?.status) ||
+              (typeof stub.episodes === 'number' && stub.episodes > 0 && stub.episodes !== hydrated?.episodes) ||
+              (stub.nextAiringEpisode?.episode && stub.nextAiringEpisode.episode !== hydrated?.nextAiringEpisode?.episode)
+            )
+          );
+          const staleThresholdMs = (isOngoing || nextEpExpired) ? 30 * 60 * 1000 : 24 * 60 * 60 * 1000;
+          if (ageMs > staleThresholdMs || nextEpExpired || stubHasUpdatedStats) {
+            await runFetch({ force: false, showSkeleton: false });
+          }
         }
         return;
       }

@@ -22,13 +22,105 @@ import {
   isSpecialIndicator,
   INDUSTRY_MAPPINGS,
 } from './slugMatcher.js';
+import { fetchStaticEpisodes, fetchStaticOverrides, fetchStaticSlugMapping } from './staticCatalog.js';
 
 // Deployed Cloudflare Worker URL
 const SLUG_MAP_API = 'https://aniplay-slugmap.skr246357.workers.dev';
 const LS_KEY = 'aniplay_slugmap_v1';
+const LS_OVERRIDES_KEY = 'aniplay_remote_overrides_v1';
+const LS_OVERRIDES_VER_KEY = 'aniplay_remote_overrides_ver';
+const OVERRIDES_TTL_MS = 5 * 60 * 1000;
 const LS_TTL = 24 * 60 * 60 * 1000; // 24h local cache
 const UNAVAILABLE_TTL = 30 * 60 * 1000; // 30m local negative cache for unreleased streams
 const inFlightRequests = new Map();
+
+let _remoteOverrides = null;
+let _overridesFetchedAt = 0;
+let _overridesPromise = null;
+
+function readRemoteOverridesSync() {
+  if (_remoteOverrides) return _remoteOverrides;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LS_OVERRIDES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          _remoteOverrides = parsed;
+          return parsed;
+        }
+      }
+    }
+  } catch { }
+  return { version: 0, slugOverrides: {}, forceRefreshIds: [] };
+}
+
+function purgeCachesForAnimeId(id) {
+  if (!id || typeof localStorage === 'undefined') return;
+  const aid = String(id);
+  try {
+    localStorage.removeItem(`${LS_KEY}_${aid}`);
+    localStorage.removeItem(`verified_ep_count_${aid}`);
+    const pfx = `stream_v32_cache_${aid}-`;
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(pfx)) toRemove.push(k);
+    }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  } catch { }
+}
+
+/**
+ * Fetches versioned hot-fix overrides from Cloudflare Pages (free, 5-min TTL).
+ * When version bumps on the server, every installed APK automatically evicts stale
+ * local slug/episode/stream caches and applies the fix — zero APK rebuild needed!
+ */
+export function ensureRemoteOverridesLoaded(force = false) {
+  if (!force && _overridesFetchedAt > 0 && Date.now() - _overridesFetchedAt < OVERRIDES_TTL_MS) {
+    return Promise.resolve(readRemoteOverridesSync());
+  }
+  if (_overridesPromise) return _overridesPromise;
+  _overridesPromise = (async () => {
+    try {
+      const data = await fetchStaticOverrides();
+      if (data && typeof data === 'object' && typeof data.version === 'number') {
+        const prevVer = (() => {
+          try { return Number(localStorage.getItem(LS_OVERRIDES_VER_KEY) || 0); } catch { return 0; }
+        })();
+        _remoteOverrides = data;
+        _overridesFetchedAt = Date.now();
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(LS_OVERRIDES_KEY, JSON.stringify(data));
+          }
+        } catch { }
+        if (data.version > prevVer) {
+          const ids = new Set([
+            ...Object.keys(data.slugOverrides || {}),
+            ...((Array.isArray(data.forceRefreshIds) ? data.forceRefreshIds : []).map(String)),
+          ]);
+          ids.forEach((aid) => purgeCachesForAnimeId(aid));
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem(LS_OVERRIDES_VER_KEY, String(data.version));
+            }
+          } catch { }
+        }
+      }
+    } catch { } finally {
+      _overridesPromise = null;
+    }
+    return readRemoteOverridesSync();
+  })();
+  return _overridesPromise;
+}
+
+function getRemoteSlugOverride(anilistId) {
+  const ov = readRemoteOverridesSync();
+  const entry = ov?.slugOverrides?.[String(anilistId)];
+  return entry && typeof entry === 'object' ? entry : null;
+}
 
 // ─── Primary API ──────────────────────────────────────────────────────────────
 
@@ -36,7 +128,7 @@ export function evictLocalCache(anilistId) {
   if (!anilistId) return;
   try {
     localStorage.removeItem(`${LS_KEY}_${anilistId}`);
-  } catch {}
+  } catch { }
 }
 
 /**
@@ -51,6 +143,21 @@ export function evictLocalCache(anilistId) {
 export function validateWorkerSlugs(anilistId, entry, targetMeta = null) {
   if (!entry) return null;
   const clean = { ...entry };
+  const remoteOv = getRemoteSlugOverride(anilistId);
+  if (remoteOv) {
+    return {
+      ...clean,
+      ...remoteOv,
+      anilistId: Number(anilistId),
+      koto: remoteOv.koto ?? clean.koto ?? null,
+      kotoId: remoteOv.kotoId ?? clean.kotoId ?? null,
+      neko: remoteOv.neko ?? clean.neko ?? null,
+      waves: remoteOv.waves ?? clean.waves ?? null,
+      hi: remoteOv.hi ?? clean.hi ?? null,
+      status: remoteOv.status || 'partial',
+      streamAvailable: remoteOv.streamAvailable !== undefined ? remoteOv.streamAvailable : true,
+    };
+  }
   const targetSeason = targetMeta?.season || (targetMeta?.title ? extractSeasonNumber(targetMeta.title) : null);
   const knownTitles = Array.from(new Set([
     targetMeta?.title,
@@ -101,7 +208,7 @@ export function validateWorkerSlugs(anilistId, entry, targetMeta = null) {
       }
     }
   }
-  if (hadMismatch && !clean.koto && !clean.neko && !clean.waves) {
+  if (hadMismatch && !clean.koto && !clean.neko && !clean.waves && !clean.hi) {
     evictLocalCache(anilistId);
     return null;
   }
@@ -110,6 +217,21 @@ export function validateWorkerSlugs(anilistId, entry, targetMeta = null) {
 
 export async function getSlugMapping(anilistId, targetMeta = null) {
   if (!anilistId) return null;
+  ensureRemoteOverridesLoaded().catch(() => { });
+  const remoteOv = getRemoteSlugOverride(anilistId);
+  if (remoteOv) {
+    return {
+      anilistId: Number(anilistId),
+      malId: remoteOv.malId || null,
+      neko: remoteOv.neko || null,
+      koto: remoteOv.koto || null,
+      kotoId: remoteOv.kotoId || null,
+      waves: remoteOv.waves || null,
+      hi: remoteOv.hi || null,
+      status: remoteOv.status || 'partial',
+      streamAvailable: remoteOv.streamAvailable !== undefined ? remoteOv.streamAvailable : true,
+    };
+  }
   const reqKey = `${anilistId}_${targetMeta?.season || 0}`;
   if (inFlightRequests.has(reqKey)) {
     return inFlightRequests.get(reqKey);
@@ -124,42 +246,65 @@ export async function getSlugMapping(anilistId, targetMeta = null) {
     if (validated) return validated;
   }
 
-  // 2. Fetch from edge server (with in-flight deduplication)
+  // 1b. Check optional static sharded archive CDN (0 Worker hits, 0 D1 reads when configured)
   const fetchPromise = (async () => {
-  try {
-    const res = await fetchWithTimeout(
-      `${SLUG_MAP_API}/slug/${anilistId}`,
-      {},
-      4000 // 4s timeout — if server is slow, fall through to scraper fallback
-    );
+    try {
+      const staticMapping = await fetchStaticSlugMapping(anilistId).catch(() => null);
+      if (staticMapping) {
+        const validatedStatic = validateSlugs(staticMapping);
+        if (validatedStatic && (validatedStatic.status === 'verified' || validatedStatic.status === 'partial')) {
+          setLocalCache(anilistId, validatedStatic, LS_TTL);
+          return validatedStatic;
+        }
+        if (staticMapping.status === 'unavailable' || staticMapping.streamAvailable === false) {
+          const unavail = {
+            anilistId,
+            malId: staticMapping.malId || null,
+            neko: null,
+            koto: null,
+            kotoId: null,
+            waves: null,
+            status: 'unavailable',
+            streamAvailable: false,
+          };
+          setLocalCache(anilistId, unavail, UNAVAILABLE_TTL);
+          return unavail;
+        }
+      }
 
-    if (!res.ok) return null;
-    const data = await res.json();
+      const res = await fetchWithTimeout(
+        `${SLUG_MAP_API}/slug/${anilistId}`,
+        {},
+        4000 // 4s timeout — if server is slow, fall through to scraper fallback
+      );
 
-    const validated = validateSlugs(data);
+      if (!res.ok) return null;
+      const data = await res.json();
 
-    // Cache locally if we have a real result (verified/partial 24h, unavailable 30m)
-    if (validated && (validated.status === 'verified' || validated.status === 'partial')) {
-      setLocalCache(anilistId, validated, LS_TTL);
-    } else if (data && (data.status === 'unavailable' || data.streamAvailable === false)) {
-      setLocalCache(anilistId, {
-        anilistId,
-        malId: data.malId || null,
-        neko: null,
-        koto: null,
-        kotoId: null,
-        waves: null,
-        status: 'unavailable',
-        streamAvailable: false,
-      }, UNAVAILABLE_TTL);
+      const validated = validateSlugs(data);
+
+      // Cache locally if we have a real result (verified/partial 24h, unavailable 30m)
+      if (validated && (validated.status === 'verified' || validated.status === 'partial')) {
+        setLocalCache(anilistId, validated, LS_TTL);
+      } else if (data && (data.status === 'unavailable' || data.streamAvailable === false)) {
+        setLocalCache(anilistId, {
+          anilistId,
+          malId: data.malId || null,
+          neko: null,
+          koto: null,
+          kotoId: null,
+          waves: null,
+          status: 'unavailable',
+          streamAvailable: false,
+        }, UNAVAILABLE_TTL);
+      }
+
+      return validated;
+    } catch {
+      return null;
+    } finally {
+      inFlightRequests.delete(reqKey);
     }
-
-    return validated;
-  } catch {
-    return null;
-  } finally {
-    inFlightRequests.delete(reqKey);
-  }
   })();
   inFlightRequests.set(reqKey, fetchPromise);
   return fetchPromise;
@@ -170,12 +315,32 @@ export async function getSlugMapping(anilistId, targetMeta = null) {
  * via the edge slug resolver. Fails open (`available: true, checked: false`)
  * on transient network errors so offline/poor connections never falsely block play.
  */
+function isExplicitHentaiEntry(anime) {
+  if (!anime) return false;
+  if (String(anime.id) === '2697') return true;
+  return Array.isArray(anime.genres) && anime.genres.some(g => typeof g === 'string' && /hentai/i.test(g));
+}
+
 export async function checkAnimeStreamAvailability(anime, { forceFresh = false } = {}) {
   const anilistId = anime?.id;
   if (!anilistId) return { available: true, checked: false, status: 'unknown' };
+  if (isExplicitHentaiEntry(anime)) {
+    return { available: true, checked: false, status: 'adult_direct' };
+  }
+
+  ensureRemoteOverridesLoaded().catch(() => { });
+  const remoteOv = getRemoteSlugOverride(anilistId);
+  if (remoteOv) {
+    if (remoteOv.streamAvailable === false) {
+      return { available: false, checked: true, status: 'unavailable', remoteOverride: true };
+    }
+    if (remoteOv.streamAvailable === true || remoteOv.koto || remoteOv.neko || remoteOv.waves || remoteOv.hi) {
+      return { available: true, checked: true, status: remoteOv.status || 'partial', remoteOverride: true };
+    }
+  }
 
   const hardcoded = INDUSTRY_MAPPINGS[String(anilistId)];
-  if (hardcoded && (hardcoded.neko || hardcoded.koto || hardcoded.waves || hardcoded.dekho || hardcoded.salt)) {
+  if (hardcoded && (hardcoded.neko || hardcoded.koto || hardcoded.waves || hardcoded.hi || hardcoded.dekho || hardcoded.salt)) {
     return { available: true, checked: true, status: 'verified' };
   }
 
@@ -185,14 +350,54 @@ export async function checkAnimeStreamAvailability(anime, { forceFresh = false }
       if (cached.status === 'unavailable' || cached.streamAvailable === false) {
         return { available: false, checked: true, status: 'unavailable', cached: true };
       }
-      if (cached.streamAvailable === true || cached.neko || cached.koto || cached.waves || cached.dekho || cached.salt) {
+      if (cached.streamAvailable === true || cached.neko || cached.koto || cached.waves || cached.hi || cached.dekho || cached.salt) {
         return { available: true, checked: true, status: cached.status || 'verified', cached: true };
       }
     }
+
+    // Check sharded Pages CDN before Worker so recent theatrical movies / unreleased titles
+    // resolve in ~150ms instead of failing open on a cold Worker timeout.
+    try {
+      const staticMapping = await fetchStaticSlugMapping(anilistId);
+      if (staticMapping) {
+        if (staticMapping.status === 'unavailable' || staticMapping.streamAvailable === false) {
+          const tsSec = Number(staticMapping.verifiedAt || staticMapping.updatedAt || 0);
+          const maxAgeMs = anime?.format === 'MOVIE' ? 72 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+          const isStaticFresh = staticMapping.animeStatus === 'NOT_YET_RELEASED'
+            || (tsSec > 0 && Date.now() - tsSec * 1000 < maxAgeMs);
+          if (isStaticFresh) {
+            setLocalCache(anilistId, {
+              anilistId,
+              malId: staticMapping.malId || null,
+              neko: null,
+              koto: null,
+              kotoId: null,
+              waves: null,
+              hi: null,
+              status: 'unavailable',
+              streamAvailable: false,
+            }, UNAVAILABLE_TTL);
+            return { available: false, checked: true, status: 'unavailable', staticCatalog: true };
+          }
+        } else if (staticMapping.streamAvailable === true || staticMapping.neko || staticMapping.koto || staticMapping.waves || staticMapping.hi) {
+          const validatedStatic = validateWorkerSlugs(anilistId, staticMapping, {
+            title: anime?.title?.english || anime?.title?.romaji,
+            english: anime?.title?.english,
+            romaji: anime?.title?.romaji,
+            format: anime?.format,
+            isMovie: anime?.format === 'MOVIE',
+          });
+          if (validatedStatic) {
+            setLocalCache(anilistId, validatedStatic, LS_TTL);
+            return { available: true, checked: true, status: validatedStatic.status || 'verified', staticCatalog: true };
+          }
+        }
+      }
+    } catch { }
   }
 
   try {
-    const qs = forceFresh ? '?live=1&fresh=1' : '?live=1';
+    const qs = '?live=1';
     const res = await fetchWithTimeout(`${SLUG_MAP_API}/slug/${anilistId}${qs}`, {}, forceFresh ? 9000 : 5500);
     if (!res.ok) return { available: true, checked: false, status: 'unknown' };
     const data = await res.json();
@@ -205,13 +410,14 @@ export async function checkAnimeStreamAvailability(anime, { forceFresh = false }
         koto: null,
         kotoId: null,
         waves: null,
+        hi: null,
         status: 'unavailable',
         streamAvailable: false,
       }, UNAVAILABLE_TTL);
       return { available: false, checked: true, status: 'unavailable' };
     }
 
-    if (data && (data.streamAvailable === true || data.neko || data.koto || data.waves || data.dekho || data.salt)) {
+    if (data && (data.streamAvailable === true || data.neko || data.koto || data.waves || data.hi || data.dekho || data.salt)) {
       const validated = validateWorkerSlugs(anilistId, data, {
         title: anime?.title?.english || anime?.title?.romaji,
         english: anime?.title?.english,
@@ -250,13 +456,48 @@ export async function batchPrefetchMappings(anilistIds) {
 
     // Cache all results
     for (const [id, mapping] of Object.entries(data.results || {})) {
+      const numId = parseInt(id, 10);
       if (mapping.status === 'verified' || mapping.status === 'partial') {
-        setLocalCache(parseInt(id, 10), mapping, LS_TTL);
+        setLocalCache(numId, mapping, LS_TTL);
       } else if (mapping.status === 'unavailable' || mapping.streamAvailable === false) {
-        setLocalCache(parseInt(id, 10), mapping, UNAVAILABLE_TTL);
+        setLocalCache(numId, mapping, UNAVAILABLE_TTL);
+      }
+      if (typeof mapping.verifiedEpisodes === 'number' && mapping.verifiedEpisodes >= 0 && typeof localStorage !== 'undefined') {
+        try {
+          const epKey = `verified_ep_count_${numId}`;
+          let shouldWrite = true;
+          const existingRaw = localStorage.getItem(epKey);
+          if (existingRaw) {
+            const existing = JSON.parse(existingRaw);
+            const age = Date.now() - Number(existing?.checkedAt || 0);
+            if (existing?.confident && age >= 0 && age < 180000) {
+              shouldWrite = false;
+            }
+          }
+          if (shouldWrite) {
+            const nextEntry = {
+              animeId: numId,
+              count: mapping.verifiedEpisodes,
+              airedHint: Number(mapping.airedHint || 0),
+              confident: true,
+              lagging: Boolean(mapping.verifiedLagging),
+              ...(Array.isArray(mapping.episodes) ? { episodes: mapping.episodes } : {}),
+              ...(Array.isArray(mapping.subEpisodes) ? { subEpisodes: mapping.subEpisodes } : {}),
+              ...(Array.isArray(mapping.dubEpisodes) ? { dubEpisodes: mapping.dubEpisodes } : {}),
+              ...(typeof mapping.subMaxEp === 'number' ? { subMaxEp: mapping.subMaxEp } : {}),
+              ...(typeof mapping.dubMaxEp === 'number' ? { dubMaxEp: mapping.dubMaxEp } : {}),
+              ttlMs: 12 * 60 * 1000,
+              checkedAt: Date.now(),
+            };
+            localStorage.setItem(epKey, JSON.stringify(nextEntry));
+            if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+              window.dispatchEvent(new CustomEvent('anime:verified_eps', { detail: nextEntry }));
+            }
+          }
+        } catch { }
       }
     }
-  } catch {}
+  } catch { }
 }
 
 /**
@@ -266,20 +507,37 @@ export async function batchPrefetchMappings(anilistIds) {
  * @param {number} anilistId
  * @param {{neko?, koto?, kotoId?, waves?}} slugs
  */
+const reportedSlugSignatures = new Map();
+const REPORT_DEDUP_TTL_MS = 12 * 60 * 60 * 1000; // Avoid re-POSTing unchanged slugs on every episode
+
 export async function reportSuccessfulPlay(anilistId, slugs) {
   if (!anilistId || !slugs) return;
   // Save to local cache immediately, merging with existing entries so we don't drop other providers
   const existingLocal = getLocalCache(anilistId) || {};
   const merged = { ...existingLocal, ...slugs, status: 'verified' };
   setLocalCache(anilistId, merged);
+
+  const idNum = parseInt(anilistId, 10);
+  const sig = `${merged.neko || ''}|${merged.koto || ''}|${merged.kotoId || ''}|${merged.waves || ''}|${merged.dekho || ''}|${merged.salt || ''}`;
+  const now = Date.now();
+  const prev = reportedSlugSignatures.get(idNum);
+  if (prev && prev.sig === sig && now - prev.at < REPORT_DEDUP_TTL_MS) {
+    return;
+  }
+  if (reportedSlugSignatures.size > 300) {
+    const oldest = reportedSlugSignatures.keys().next().value;
+    if (oldest !== undefined) reportedSlugSignatures.delete(oldest);
+  }
+  reportedSlugSignatures.set(idNum, { sig, at: now });
+
   // Also report to Cloudflare Worker (fire and forget)
   try {
     fetch(`${SLUG_MAP_API}/report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ anilistId: parseInt(anilistId, 10), ...merged }),
-    }).catch(() => {}); // intentionally ignore errors
-  } catch {}
+      body: JSON.stringify({ anilistId: idNum, ...merged }),
+    }).catch(() => { }); // intentionally ignore errors
+  } catch { }
 }
 
 /**
@@ -302,6 +560,9 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
   // Validate Cloud Edge responses against known titles/mappings to prevent poisoned KV slugs serving the wrong anime
   const sanitizeEdgePayload = (data, fromResolve = false) => {
     if (!data) return null;
+    ensureRemoteOverridesLoaded().catch(() => { });
+    const remoteOvObj = getRemoteSlugOverride(anilistId);
+    const isAuthoritative = Boolean(data.authoritative || remoteOvObj);
     const targetMeta = validationCtx?.targetMeta || null;
     const knownTitles = Array.from(new Set([
       animeTitle,
@@ -312,7 +573,7 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
     ].filter(Boolean)));
     const isMovieTarget = Boolean(targetMeta?.format === 'MOVIE' || targetMeta?.isMovie);
 
-    if (data.animeTitle && knownTitles.length > 0) {
+    if (!isAuthoritative && data.animeTitle && knownTitles.length > 0) {
       const score = Math.max(...knownTitles.map(qt =>
         calculateMatchScore({ title: data.animeTitle, slug: data.slug || '' }, qt, isMovieTarget, targetMeta)
       ));
@@ -322,15 +583,18 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
       }
     }
 
-    // Check if local slug cache / authoritative INDUSTRY_MAPPINGS knows our koto slug is poisoned/unverified
+    // Check if local slug cache / remote override / authoritative INDUSTRY_MAPPINGS knows our koto slug is poisoned/stale
     let kotoAllowed = true;
     const cachedMap = getLocalCache(anilistId);
-    const hardcodedKoto = INDUSTRY_MAPPINGS[String(anilistId)]?.anikoto;
-    const effectiveKotoSlug = data.slug || cachedMap?.koto || null;
+    const remoteKoto = remoteOvObj?.koto || null;
+    const hardcodedKoto = remoteKoto || INDUSTRY_MAPPINGS[String(anilistId)]?.anikoto;
+    const effectiveKotoSlug = data.slug || data.koto || cachedMap?.koto || null;
 
-    if (hardcodedKoto && cachedMap?.koto && cachedMap.koto !== hardcodedKoto) {
+    if (remoteKoto && effectiveKotoSlug && effectiveKotoSlug !== remoteKoto) {
       kotoAllowed = false;
-    } else if (effectiveKotoSlug && knownTitles.length > 0) {
+    } else if (!isAuthoritative && hardcodedKoto && effectiveKotoSlug && effectiveKotoSlug !== hardcodedKoto) {
+      kotoAllowed = false;
+    } else if (!isAuthoritative && effectiveKotoSlug && knownTitles.length > 0) {
       const cleanSlug = String(effectiveKotoSlug).replace(/-[a-z0-9]{4,6}$/i, '').replace(/-\d+$/, '').replace(/-/g, ' ');
       const sScore = Math.max(...knownTitles.map(qt =>
         calculateMatchScore({ title: cleanSlug, slug: effectiveKotoSlug }, qt, isMovieTarget, targetMeta)
@@ -339,11 +603,15 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
         console.warn(`[slugMapClient] Rejecting poisoned Server 2 slug "${effectiveKotoSlug}" from Cloud Edge (score: ${sScore.toFixed(2)})`);
         kotoAllowed = false;
       }
-    } else if (fromResolve && knownTitles.length > 0 && !hardcodedKoto) {
-      // Worker /resolve omits slug/title; only trust its Server 2 if we didn't already detect a poisoned Worker slug
+    } else if (fromResolve && knownTitles.length > 0 && !hardcodedKoto && data.slug === undefined && data.koto === undefined) {
+      // Legacy Worker payload without slug/koto: only block if local cache explicitly recorded a mismatched slug
       const rawMap = getLocalCache(anilistId);
-      if (rawMap && !rawMap.koto) {
-        kotoAllowed = false;
+      if (rawMap && rawMap.koto) {
+        const cleanSlug = String(rawMap.koto).replace(/-[a-z0-9]{4,6}$/i, '').replace(/-\d+$/, '').replace(/-/g, ' ');
+        const rScore = Math.max(...knownTitles.map(qt =>
+          calculateMatchScore({ title: cleanSlug, slug: rawMap.koto }, qt, isMovieTarget, targetMeta)
+        ));
+        if (rScore < 0.72) kotoAllowed = false;
       }
     }
 
@@ -371,26 +639,25 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
       const data = await res.json();
       if (data && (data.cached || data.sources?.length > 0 || data.servers?.length > 0)) {
         const isStale = data.savedAt && (Math.floor(Date.now() / 1000) - Number(data.savedAt) > 1500);
-        if (isStale) {
-          console.warn(`[slugMapClient] Edge cache expired (>25m old) for ${anilistId} ep ${episode} — requiring fresh scrape`);
-          return null;
-        }
-
-        const sanitized = sanitizeEdgePayload(data, false);
-        if (sanitized) {
-          const s0 = sanitized.servers?.[0];
-          const s0IsAniHd = s0 ? isAniHdServerEntry(s0) : false;
-          const hasWaves = (sanitized.servers || []).some(s => {
-            const u = ((s?.videoUrl || '') + ' ' + (s?.embedUrl || '') + ' ' + (s?.referer || '')).toLowerCase();
-            return u.includes('zokoanime') || u.includes('dramahot') || u.includes('drama1.cfd') || u.includes('megavid') || u.includes('savedly') || u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') || u.includes('burntburst') || s?.family === 'waves';
-          });
-          if (!s0IsAniHd || hasWaves) {
-            return sanitized;
+        if (!isStale) {
+          const sanitized = sanitizeEdgePayload(data, false);
+          if (sanitized) {
+            const s0 = sanitized.servers?.[0];
+            const s0IsAniHd = s0 ? isAniHdServerEntry(s0) : false;
+            const hasWaves = (sanitized.servers || []).some(s => {
+              const u = ((s?.videoUrl || '') + ' ' + (s?.embedUrl || '') + ' ' + (s?.referer || '')).toLowerCase();
+              return u.includes('zokoanime') || u.includes('dramahot') || u.includes('drama1.cfd') || u.includes('megavid') || u.includes('savedly') || u.includes('echovideo') || u.includes('roburnt') || u.includes('dpopdrop') || u.includes('burntburst') || s?.family === 'waves';
+            });
+            if (!s0IsAniHd || hasWaves) {
+              return sanitized;
+            }
           }
+        } else {
+          console.warn(`[slugMapClient] Edge cache expired (>25m old) for ${anilistId} ep ${episode} — falling through to /resolve/`);
         }
       }
     }
-  } catch {}
+  } catch { }
 
   // 2. Centralized Datacenter Edge Resolver (/resolve)
   // Cloudflare Worker executes the 6-step scrape via 10Gbps fiber and decrypts the stream
@@ -399,7 +666,7 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
     const res = await fetchWithTimeout(
       `${SLUG_MAP_API}/resolve/${anilistId}/${episode}${titleParam}`,
       signal ? { signal } : {},
-      4000 // Datacenter scraper finishes in ~1-1.5s
+      7500 // Allow slower mobile RTTs to finish cleanly on Worker before falling back to phone scrapers
     );
     if (res.ok) {
       const data = await res.json();
@@ -408,7 +675,7 @@ export async function getCloudStream(anilistId, episode, animeTitle = '', signal
         if (sanitized) return sanitized;
       }
     }
-  } catch {}
+  } catch { }
 
   return null;
 }
@@ -505,7 +772,8 @@ export function reportStreamQoE({ cdnHost = '', family = '', ttfbMs = 0, rebuffe
   }
   writeQoeStore(store);
 
-  if (now - lastQoePostAt >= 25_000) {
+  const minPostGapMs = fatal ? 15_000 : 120_000;
+  if (now - lastQoePostAt >= minPostGapMs) {
     lastQoePostAt = now;
     try {
       fetch(`${SLUG_MAP_API}/qoe`, {
@@ -519,7 +787,7 @@ export function reportStreamQoE({ cdnHost = '', family = '', ttfbMs = 0, rebuffe
           fatal: Boolean(fatal),
           durationSec: Math.round(durationSec || 0),
         }),
-      }).catch(() => {});
+      }).catch(() => { });
     } catch { }
   }
 }
@@ -669,7 +937,7 @@ export function reportCloudStream(anilistId, episode, streamData) {
       safeServers = safeServers.filter(s => !s.videoUrl || !otherUrls.has(s.videoUrl.trim().toLowerCase()));
       safeSources = safeSources.filter(s => !s.url || !otherUrls.has(s.url.trim().toLowerCase()));
     }
-  } catch (_) {}
+  } catch (_) { }
 
   if (safeServers.length === 0 && safeSources.length === 0) {
     console.warn(`[reportCloudStream] Dropping report for ep ${epNum}: all candidate streams tag or match a different episode`);
@@ -687,8 +955,8 @@ export function reportCloudStream(anilistId, episode, streamData) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(safeData),
-    }).catch(() => {});
-  } catch {}
+    }).catch(() => { });
+  } catch { }
 }
 
 
@@ -713,7 +981,7 @@ function setLocalCache(anilistId, data, ttlMs = LS_TTL) {
       data,
       exp: Date.now() + ttlMs
     }));
-  } catch {}
+  } catch { }
 }
 
 // ─── Utility ──────────────────────────────────────────────────────────────────
@@ -722,7 +990,7 @@ function fetchWithTimeout(url, options = {}, ms = 3000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
 
-  if (options.signal) {
+  if (options.signal && typeof options.signal.addEventListener === 'function') {
     if (options.signal.aborted) {
       clearTimeout(timer);
       controller.abort();
@@ -734,4 +1002,187 @@ function fetchWithTimeout(url, options = {}, ms = 3000) {
   const { signal: _ignored, ...restOptions } = options;
   return fetch(url, { ...restOptions, signal: controller.signal })
     .finally(() => clearTimeout(timer));
+}
+
+/**
+ * Queries the Cloudflare Edge endpoint `/episodes/:anilistId` to verify how many
+ * episodes actually exist on scraping servers (AniKoto / AniNeko / ZokoAnime / MegaVid),
+ * preventing AniList's official Crunchyroll air schedule from showing un-uploaded episodes.
+ */
+export async function getVerifiedEpisodeCount(anime, { airedHint = 0, forceFresh = false } = {}) {
+  const anilistId = anime?.id;
+  if (!anilistId) return { verifiedEpisodes: null, confident: false };
+  if (isExplicitHentaiEntry(anime)) {
+    return { verifiedEpisodes: null, confident: false };
+  }
+
+  const hint = Math.max(0, Number(airedHint) || 0);
+  const lsKey = `verified_ep_count_${anilistId}`;
+
+  if (!forceFresh) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(lsKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.confident && typeof parsed.count === 'number') {
+            const age = Date.now() - Number(parsed.checkedAt || 0);
+            const fallbackTtl = anime?.status === 'FINISHED' ? 24 * 60 * 60 * 1000 : 12 * 60 * 1000;
+            const ttlMs = parsed.count === 0 ? 3 * 60 * 1000 : (parsed.lagging ? 4 * 60 * 1000 : (Number(parsed.ttlMs) || fallbackTtl));
+            const hintMatches = hint === 0
+              || parsed.count >= hint
+              || Number(parsed.airedHint || 0) >= hint
+              || (Number(parsed.airedHint || 0) === 0 && age <= 2 * 60 * 1000);
+            if (age >= 0 && age <= ttlMs && hintMatches) {
+              return {
+                verifiedEpisodes: parsed.count,
+                airedHint: parsed.airedHint,
+                confident: true,
+                lagging: Boolean(hint > 0 && parsed.count < hint),
+                episodes: Array.isArray(parsed.episodes) ? parsed.episodes : null,
+                subEpisodes: Array.isArray(parsed.subEpisodes) ? parsed.subEpisodes : null,
+                dubEpisodes: Array.isArray(parsed.dubEpisodes) ? parsed.dubEpisodes : null,
+                subMaxEp: typeof parsed.subMaxEp === 'number' ? parsed.subMaxEp : null,
+                dubMaxEp: typeof parsed.dubMaxEp === 'number' ? parsed.dubMaxEp : null,
+                checkedAt: parsed.checkedAt,
+                cached: true,
+              };
+            }
+          }
+        }
+      }
+    } catch { }
+  }
+
+  const inflightKey = `ep:${anilistId}:${hint}:${forceFresh ? '1' : '0'}`;
+  if (inFlightRequests.has(inflightKey)) {
+    return inFlightRequests.get(inflightKey);
+  }
+
+  const promise = (async () => {
+    try {
+      let data = null;
+      if (!forceFresh) {
+        const staticEps = await fetchStaticEpisodes(anilistId).catch(() => null);
+        if (staticEps && staticEps.confident && typeof staticEps.verifiedEpisodes === 'number') {
+          const syncedAtMs = staticEps.syncedAt ? Date.parse(staticEps.syncedAt) : 0;
+          const staticMaxAgeMs = anime?.status === 'FINISHED'
+            ? 7 * 24 * 60 * 60 * 1000
+            : 24 * 60 * 60 * 1000;
+          const isStaticFresh = syncedAtMs > 0 && (Date.now() - syncedAtMs) < staticMaxAgeMs;
+          if (isStaticFresh) {
+            data = {
+              ...staticEps,
+              episodes: Array.isArray(staticEps.data)
+                ? staticEps.data.map((e) => Number(e?.number)).filter((n) => n > 0)
+                : (Array.isArray(staticEps.episodes) ? staticEps.episodes : null),
+              cached: true,
+              staticCatalog: true,
+            };
+          }
+        }
+      }
+      if (!data) {
+        const statusQ = anime?.status ? `&status=${encodeURIComponent(anime.status)}` : '';
+        const qs = `?airedHint=${hint}${statusQ}`;
+        const res = await fetchWithTimeout(`${SLUG_MAP_API}/episodes/${anilistId}${qs}`, {}, forceFresh ? 10000 : 8500);
+        if (!res.ok) return { verifiedEpisodes: null, confident: false };
+        data = await res.json();
+      }
+      if (!data || !data.confident || typeof data.verifiedEpisodes !== 'number') {
+        return { verifiedEpisodes: null, confident: false };
+      }
+
+      const lagging = Boolean(hint > 0 && data.verifiedEpisodes < hint);
+      const episodes = Array.isArray(data.episodes) ? data.episodes : null;
+      const subEpisodes = Array.isArray(data.subEpisodes) ? data.subEpisodes : null;
+      const dubEpisodes = Array.isArray(data.dubEpisodes) ? data.dubEpisodes : null;
+      const subMaxEp = typeof data.subMaxEp === 'number' ? data.subMaxEp : null;
+      const dubMaxEp = typeof data.dubMaxEp === 'number' ? data.dubMaxEp : null;
+      const entry = {
+        animeId: anilistId,
+        count: data.verifiedEpisodes,
+        airedHint: hint || data.airedHint || 0,
+        confident: true,
+        lagging,
+        ...(episodes ? { episodes } : {}),
+        ...(subEpisodes ? { subEpisodes } : {}),
+        ...(dubEpisodes ? { dubEpisodes } : {}),
+        ...(subMaxEp != null ? { subMaxEp } : {}),
+        ...(dubMaxEp != null ? { dubMaxEp } : {}),
+        ttlMs: data.verifiedEpisodes === 0 ? 3 * 60 * 1000 : (lagging ? 4 * 60 * 1000 : (anime?.status === 'FINISHED' ? 24 * 60 * 60 * 1000 : 12 * 60 * 1000)),
+        checkedAt: Date.now(),
+      };
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(lsKey, JSON.stringify(entry));
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('anime:verified_eps', { detail: entry }));
+        }
+      } catch { }
+
+      return {
+        verifiedEpisodes: data.verifiedEpisodes,
+        airedHint: entry.airedHint,
+        confident: true,
+        lagging: entry.lagging,
+        episodes,
+        subEpisodes,
+        dubEpisodes,
+        subMaxEp,
+        dubMaxEp,
+        checkedAt: entry.checkedAt,
+        cached: Boolean(data.cached),
+      };
+    } catch {
+      return { verifiedEpisodes: null, confident: false };
+    } finally {
+      inFlightRequests.delete(inflightKey);
+    }
+  })();
+
+  inFlightRequests.set(inflightKey, promise);
+  return promise;
+}
+
+/**
+ * Self-healing clamp when playback confirms episode N has zero servers across scrapers.
+ * Immediately lowers cached verified episode count so DetailScreen & PlayerScreen stop listing unplayable episodes.
+ */
+export function clampVerifiedEpisodeCount(anilistId, maxPlayableEp, airedHint = 0) {
+  if (!anilistId || !Number.isFinite(Number(maxPlayableEp))) return;
+  const clamped = Math.max(0, Math.floor(Number(maxPlayableEp)));
+  const lsKey = `verified_ep_count_${anilistId}`;
+  try {
+    let nextCount = clamped;
+    let prev = null;
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(lsKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.count === 'number' && parsed.confident) {
+          prev = parsed;
+          nextCount = Math.min(parsed.count, clamped);
+        }
+      }
+      const entry = {
+        animeId: anilistId,
+        count: nextCount,
+        airedHint: Number(airedHint) || prev?.airedHint || nextCount,
+        confident: true,
+        lagging: true,
+        ...(Array.isArray(prev?.episodes) ? { episodes: prev.episodes.filter(ep => ep <= nextCount) } : {}),
+        ...(Array.isArray(prev?.subEpisodes) ? { subEpisodes: prev.subEpisodes.filter(ep => ep <= nextCount) } : {}),
+        ...(Array.isArray(prev?.dubEpisodes) ? { dubEpisodes: prev.dubEpisodes.filter(ep => ep <= nextCount) } : {}),
+        ...(typeof prev?.subMaxEp === 'number' ? { subMaxEp: Math.min(prev.subMaxEp, nextCount) } : {}),
+        ...(typeof prev?.dubMaxEp === 'number' ? { dubMaxEp: Math.min(prev.dubMaxEp, nextCount) } : {}),
+        checkedAt: Date.now(),
+      };
+      localStorage.setItem(lsKey, JSON.stringify(entry));
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('anime:verified_eps', { detail: entry }));
+      }
+    }
+  } catch { }
 }

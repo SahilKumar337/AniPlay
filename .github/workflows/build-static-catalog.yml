@@ -1,0 +1,99 @@
+name: Build & Deploy Static Anime Catalog (Cloudflare Pages)
+
+on:
+  schedule:
+    # 12h refresh (~60 deploys/mo — well under Cloudflare Pages' 500/mo free cap)
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode (airing skips finished archived anime; full rebuilds all)'
+        required: false
+        default: 'airing'
+        type: choice
+        options:
+          - airing
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-catalog-cf-pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore frozen finished-anime archive shards
+        uses: actions/cache@v4
+        with:
+          path: slug-server/dist-catalog/v1/archive
+          key: static-archive-v1-${{ github.run_id }}
+          restore-keys: |
+            static-archive-v1-
+      - name: Hydrate missing archive shards & overrides.json from live Pages CDN
+        working-directory: slug-server
+        run: node scripts/hydrate_archive_from_pages.mjs --out=dist-catalog --base=https://aniplay-catalog.pages.dev
+      - name: Export full D1 slug archive (preserves all 18k–20k+ rows & permanent details)
+        working-directory: slug-server
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/export_d1_archive.mjs --out=dist-catalog
+      - name: Backfill permanent details for any newly finished anime
+        working-directory: slug-server
+        run: node scripts/backfill_archive_details.mjs --out=dist-catalog --limit=250
+      - name: Refresh compact airing.json & home.json (Archive-once + 12h Airing)
+        working-directory: slug-server
+        env:
+          ANIPLAY_WORKER_URL: https://aniplay-slugmap.skr246357.workers.dev
+          CATALOG_LIMIT: '150'
+          CATALOG_MODE: ${{ inputs.mode || 'airing' }}
+        run: node scripts/build_static_catalog.mjs --out=dist-catalog
+      - name: Pre-deploy safety gate (blocks wiping archive details or overrides.json)
+        working-directory: slug-server
+        run: node scripts/hydrate_archive_from_pages.mjs --out=dist-catalog --verify-only --min-shards=1000 --min-details=17000
+      - name: Write Cloudflare Pages _headers
+        working-directory: slug-server
+        run: |
+          cat <<'EOF' > dist-catalog/_headers
+          /v1/archive/*
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+          /v1/airing/*
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=600, stale-while-revalidate=3600
+
+          /v1/airing.json
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=600, stale-while-revalidate=3600
+
+          /v1/home.json
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=600, stale-while-revalidate=3600
+
+          /v1/index.json
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=600, stale-while-revalidate=3600
+
+          /v1/archive-manifest.json
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=3600
+
+          /v1/overrides.json
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=300, stale-while-revalidate=3600
+          EOF
+      - name: Deploy to Cloudflare Pages (aniplay-catalog)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy slug-server/dist-catalog --project-name=aniplay-catalog --branch=main

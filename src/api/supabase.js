@@ -1,11 +1,103 @@
 import { createClient } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NativeModules } from 'react-native';
 import { ensureLegacyCapacitorMigration } from '../utils/rnPolyfills.js';
 import { resolveStableDeviceId } from '../utils/deviceHeartbeat.js';
 import { reportAppEvent } from './adminService.js';
 
+const AniPlayNative = NativeModules?.AniPlayNative || null;
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://mvegjpstqfakfyvqmjaa.supabase.co';
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || 'sb_publishable_x012bKrRN9TDkreJb6sAZg_amEfWIIf';
+
+let _outboxFlushInFlight = null;
+let _lastOutboxFlushAt = 0;
+
+function isRetryableCloudError(err) {
+  if (!err) return false;
+  const status = Number(err.status || err.statusCode || 0);
+  if (status >= 500 || status === 429) return true;
+  const msg = String(err.message || err.details || err || '').toLowerCase();
+  return (
+    msg.includes('network request failed') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('econnreset') ||
+    msg.includes('offline') ||
+    msg.includes('socket') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504')
+  );
+}
+
+async function enqueueNativeSyncOutbox(userId, animeId, op, payloadObj = null) {
+  if (!AniPlayNative?.enqueueSyncOutbox || !userId || !animeId) return;
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token || '';
+    if (!token) return;
+    AniPlayNative.enqueueSyncOutbox(
+      supabaseUrl,
+      supabaseAnonKey,
+      token,
+      String(userId),
+      String(animeId),
+      op,
+      payloadObj ? JSON.stringify(payloadObj) : null
+    );
+  } catch (_) {}
+}
+
+export async function flushNativeSyncOutbox(force = false) {
+  if (!AniPlayNative?.getPendingSyncOutbox || !AniPlayNative?.clearSyncOutboxKeys) return { flushed: 0 };
+  if (_outboxFlushInFlight) return _outboxFlushInFlight;
+  if (!force && Date.now() - _lastOutboxFlushAt < 30_000) return { flushed: 0 };
+
+  _outboxFlushInFlight = (async () => {
+    try {
+      const raw = await AniPlayNative.getPendingSyncOutbox();
+      const items = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(items) || items.length === 0) return { flushed: 0 };
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user) return { flushed: 0 };
+      _lastOutboxFlushAt = Date.now();
+      const doneKeys = [];
+      for (const item of items) {
+        if (!item?.key || item.userId !== session.user.id) continue;
+        try {
+          if (item.op === 'upsert_watchlist' && item.payload) {
+            const { error } = await supabase
+              .from('watchlist')
+              .upsert(item.payload, { onConflict: 'user_id,anime_id' })
+              .select('id');
+            if (!error || !isRetryableCloudError(error)) doneKeys.push(item.key);
+          } else if (item.op === 'delete_watchlist' && item.animeId) {
+            const { error } = await supabase
+              .from('watchlist')
+              .delete()
+              .eq('user_id', session.user.id)
+              .eq('anime_id', String(item.animeId));
+            if (!error || !isRetryableCloudError(error)) doneKeys.push(item.key);
+          } else {
+            doneKeys.push(item.key);
+          }
+        } catch (err) {
+          if (!isRetryableCloudError(err)) doneKeys.push(item.key);
+        }
+      }
+      if (doneKeys.length > 0) {
+        await AniPlayNative.clearSyncOutboxKeys(doneKeys);
+      }
+      return { flushed: doneKeys.length };
+    } catch (_) {
+      return { flushed: 0 };
+    } finally {
+      _outboxFlushInFlight = null;
+    }
+  })();
+  return _outboxFlushInFlight;
+}
 
 const authStorage = {
   getItem: (key) => ensureLegacyCapacitorMigration().catch(() => {}).then(() => AsyncStorage.getItem(key)),
@@ -39,10 +131,12 @@ async function getLocalUser() {
           try {
             const refreshed = await supabase.auth.refreshSession();
             if (refreshed?.data?.session?.user) {
+              flushNativeSyncOutbox(false).catch(() => {});
               return refreshed.data.session.user;
             }
           } catch (_) {}
         }
+        flushNativeSyncOutbox(false).catch(() => {});
         return session.user;
       }
       return null;
@@ -196,6 +290,7 @@ export async function cloudSignOut() {
       );
       if (authKeys.length > 0) await AsyncStorage.multiRemove(authKeys);
       localStorage?.removeItem?.('aniplay_last_sync_at');
+      AniPlayNative?.clearSyncOutbox?.();
     } catch (_) {}
   }
 }
@@ -250,24 +345,38 @@ export async function syncCloudProgress(animeId, status, favorite, progressObj) 
     updated_at: new Date(updatedAtMs > 0 ? updatedAtMs : Date.now()).toISOString(),
   };
 
-  const { data, error } = await supabase
-    .from('watchlist')
-    .upsert(payload, { onConflict: 'user_id,anime_id' })
-    .select('id');
-  if (error) throw error;
-  return data;
+  try {
+    const { data, error } = await supabase
+      .from('watchlist')
+      .upsert(payload, { onConflict: 'user_id,anime_id' })
+      .select('id');
+    if (error) throw error;
+    return data;
+  } catch (err) {
+    if (isRetryableCloudError(err)) {
+      await enqueueNativeSyncOutbox(user.id, animeId, 'upsert_watchlist', payload);
+    }
+    throw err;
+  }
 }
 
 export async function removeCloudWatchlistItem(animeId) {
   const user = await getLocalUser();
   if (!user || !animeId) return null;
-  const { error } = await supabase
-    .from('watchlist')
-    .delete()
-    .eq('user_id', user.id)
-    .eq('anime_id', String(animeId));
-  if (error) throw error;
-  return true;
+  try {
+    const { error } = await supabase
+      .from('watchlist')
+      .delete()
+      .eq('user_id', user.id)
+      .eq('anime_id', String(animeId));
+    if (error) throw error;
+    return true;
+  } catch (err) {
+    if (isRetryableCloudError(err)) {
+      await enqueueNativeSyncOutbox(user.id, animeId, 'delete_watchlist', null);
+    }
+    throw err;
+  }
 }
 
 export async function removeCloudWatchlistItems(animeIds = []) {

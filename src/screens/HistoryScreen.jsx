@@ -13,6 +13,7 @@ import {
 import { useResponsiveLayout } from '../utils/responsive.js';
 import { getTitle, getCover } from '../api/anilist.js';
 import { getDetailCache } from '../utils/cache.js';
+import { getVerifiedDisplayEpisodeCount } from '../utils/animeStreamUtils.js';
 import AppTopBar from '../components/AppTopBar.jsx';
 import ConfirmActionModal from '../components/ConfirmActionModal.jsx';
 import {
@@ -83,7 +84,7 @@ export default function HistoryScreen({ initialTab: propInitialTab = 'All', head
       const p = epsMap[String(ep)] || null;
       const pct = p?.duration > 0 ? Math.min(100, Math.round((p.time / p.duration) * 100)) : 0;
       const epDone = Boolean(p?.completed || (p?.duration > 0 && p.time / p.duration >= 0.85));
-      const totalEps = item.episodes || null;
+      const totalEps = getVerifiedDisplayEpisodeCount(item);
       const isDone = totalEps
         ? doneEpsCount >= totalEps || (ep >= totalEps && epDone)
         : epDone;
@@ -125,7 +126,7 @@ export default function HistoryScreen({ initialTab: propInitialTab = 'All', head
       const p = latestProgEntry?.[1] || null;
       const pct = p?.duration > 0 ? Math.min(100, Math.round((p.time / p.duration) * 100)) : 0;
       const epDone = Boolean(p?.completed || (p?.duration > 0 && p.time / p.duration >= 0.85));
-      const totalEps = animeMeta.episodes || null;
+      const totalEps = getVerifiedDisplayEpisodeCount(animeMeta);
       const isDone = totalEps
         ? doneEpsCount >= totalEps || (ep >= totalEps && epDone)
         : epDone;

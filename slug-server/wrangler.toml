@@ -1,0 +1,28 @@
+name = "aniplay-slugmap"
+main = "src/index.js"
+compatibility_date = "2024-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# D1 SQLite database — stores ALL anime slug mappings
+[[d1_databases]]
+binding = "DB"
+database_name = "aniplay-slugmap"
+database_id = "1961e4eb-0938-4cf5-b092-c9f02401ddc9"
+
+# KV cache — ultra-fast edge cache layer (TTL-based, D1 is source of truth)
+[[kv_namespaces]]
+binding = "SLUG_CACHE"
+id = "8ae7d40713ff4f97b139572db2fe6e8c"
+
+# Cron: auto-seed and re-verify every 10 minutes in Cloudflare cloud (144/day, stays well inside free D1/Worker quotas)
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+ANINEKO_DOMAIN = "https://anineko.es"
+ANIKOTO_DOMAIN = "https://anikoto.cz"
+ANIWAVES_DOMAIN = "https://aniwaves.ru"
+
+# Rate limiting: respect scraper sites
+MAX_RESOLVE_PER_CRON = "50"
+MIN_SCORE_THRESHOLD = "0.95"

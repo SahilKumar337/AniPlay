@@ -28,6 +28,7 @@ import {
 } from './src/utils/transitionGate.js';
 import { warmHaptics } from './src/utils/haptics.js';
 import { startColdStartWarmup } from './src/utils/coldStartWarmup.js';
+import { ensureRemoteOverridesLoaded } from './src/utils/slugMapClient.js';
 import { getAniPlayNative } from './src/utils/nativeHttp.js';
 import { attachForegroundUpdateCheck, checkForUpdates } from './src/utils/appUpdater.js';
 import { initDeviceHeartbeat, setHeartbeatUser } from './src/utils/deviceHeartbeat.js';
@@ -157,6 +158,9 @@ function AppRootInner() {
   useEffect(() => {
     // Pause background startup jobs until launch entrance & initial Home mount settle cleanly
     beginTransition('app_launch', 500);
+    schedulePostLaunchTask(() => {
+      ensureRemoteOverridesLoaded().catch(() => {});
+    }, 800);
     if (!mountNavigator) {
       const rafId = requestAnimationFrame(() => {
         setMountNavigator(true);

@@ -11,7 +11,7 @@ const MY_TICKETS_CACHE_KEY = 'aniplay_my_feedback_tickets_v1';
 export const DEFAULT_ADMIN_ALERT_PREFS = Object.freeze({
   enabled: true,
   foregroundService: true,
-  intervalSec: 12,
+  intervalSec: 30,
   categories: {
     feedback: true,
     stream_error: true,
@@ -73,7 +73,7 @@ export function loadAdminAlertPrefs() {
     return {
       enabled: parsed?.enabled !== false,
       foregroundService: parsed?.foregroundService !== false,
-      intervalSec: Math.min(120, Math.max(8, Number(parsed?.intervalSec || 12))),
+      intervalSec: Math.min(120, Math.max(15, Number(parsed?.intervalSec || 30))),
       categories: {
         ...DEFAULT_ADMIN_ALERT_PREFS.categories,
         ...(parsed?.categories && typeof parsed.categories === 'object' ? parsed.categories : {}),
@@ -91,7 +91,7 @@ export async function saveAndApplyAdminAlertPrefs(nextPrefs, { lastSeenEventId =
   const normalized = {
     enabled: nextPrefs?.enabled !== false,
     foregroundService: nextPrefs?.foregroundService !== false,
-    intervalSec: Math.min(120, Math.max(8, Number(nextPrefs?.intervalSec || 12))),
+    intervalSec: Math.min(120, Math.max(15, Number(nextPrefs?.intervalSec || 30))),
     categories: {
       ...DEFAULT_ADMIN_ALERT_PREFS.categories,
       ...(nextPrefs?.categories || {}),
@@ -296,9 +296,14 @@ export async function reportAppEvent({
   if (!eventType || !title) return false;
   try {
     const now = Date.now();
+    // Keep critical alerts real-time while deduplicating routine activity to protect free Worker/D1 quotas
+    const defaultWindowMs = eventType === 'app_open'
+      ? 60 * 60 * 1000
+      : (eventType === 'playback' ? 20 * 60 * 1000 : dedupWindowMs);
+    const effectiveWindowMs = Math.max(dedupWindowMs, defaultWindowMs);
     const effectiveKey = dedupKey || `${eventType}:${animeId || ''}:${episode || 0}:${title.slice(0, 60)}`;
     const prevAt = RECENT_EVENT_DEDUP.get(effectiveKey) || 0;
-    if (now - prevAt < dedupWindowMs) return false;
+    if (now - prevAt < effectiveWindowMs) return false;
     RECENT_EVENT_DEDUP.set(effectiveKey, now);
     if (RECENT_EVENT_DEDUP.size > 80) {
       const oldest = RECENT_EVENT_DEDUP.keys().next().value;

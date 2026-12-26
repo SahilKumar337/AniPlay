@@ -42,10 +42,15 @@ import { useAnimeDetail } from '../hooks/useAnimeDetail.js';
 import { useAnimeStream } from '../hooks/useAnimeStream.js';
 import {
   getAiredEpisodeCount,
+  shouldVerifyScraperEpisodes,
+  shouldHoldUntilVerified,
+  readCachedVerifiedEpCount,
+  computeEffectiveEpisodeCount,
   checkAnimeDubFromCache,
   getEpisodeDubAvailability,
   getServerFamily,
 } from '../utils/animeStreamUtils.js';
+import { getVerifiedEpisodeCount } from '../utils/slugMapClient.js';
 import {
   setSessionPreferredTrack,
   clearServerSelectionHistory,
@@ -217,6 +222,11 @@ export default function PlayerScreen({ route, navigation }) {
     if (!resolvedAnimeId) return 0;
     try { return Number(localStorage.getItem(`discovered_ep_count_${resolvedAnimeId}`)) || 0; } catch (_) { return 0; }
   });
+  const [verifiedEpState, setVerifiedEpState] = useState(() => {
+    const cached = readCachedVerifiedEpCount(resolvedAnimeId);
+    return cached || { animeId: resolvedAnimeId || null, count: null, episodes: null, confident: false };
+  });
+  const [verifyResolved, setVerifyResolved] = useState(() => Boolean(readCachedVerifiedEpCount(resolvedAnimeId)?.confident));
   const [offlineDownloads, setOfflineDownloads] = useState(() => {
     const list = [];
     downloadManager.getDownloadsList().forEach((d) => {
@@ -422,9 +432,24 @@ export default function PlayerScreen({ route, navigation }) {
 
   const initialAiredEps = useMemo(() => {
     const aired = getAiredEpisodeCount(anime);
+    const activeVerified = (verifiedEpState?.animeId === (anime?.id || resolvedAnimeId) && verifiedEpState?.confident)
+      ? verifiedEpState
+      : null;
+    if (activeVerified) {
+      const eff = computeEffectiveEpisodeCount({
+        anime: anime || { id: resolvedAnimeId },
+        officialAired: aired || anime?.episodes || 0,
+        verifiedState: activeVerified,
+      });
+      return Math.max(1, eff);
+    }
+    if (!verifyResolved && !isOffline && shouldHoldUntilVerified(anime)) {
+      const safeCap = aired || anime?.episodes || currentEp;
+      return Math.max(1, Math.min(safeCap, Math.max(currentEp, discoveredEpCount || currentEp)));
+    }
     const fb = discoveredEpCount > 0 ? discoveredEpCount : (aired > 0 ? 0 : metaMaxEp);
     return Math.max(1, aired || 0, fb || 0, anime?.episodes || 0, currentEp);
-  }, [anime, discoveredEpCount, metaMaxEp, currentEp]);
+  }, [anime, resolvedAnimeId, verifiedEpState, verifyResolved, isOffline, discoveredEpCount, metaMaxEp, currentEp]);
 
   const routeAudioTrack =
     !isOffline && (route.params?.subOrDub === 'dub' || route.params?.subOrDub === 'sub')
@@ -471,33 +496,108 @@ export default function PlayerScreen({ route, navigation }) {
       if (c > 0) setDiscoveredEpCount(prev => (c > prev ? c : prev));
     } catch (_) { }
 
+    let cancelled = false;
+    let safetyTimer = null;
+    const cachedVerified = readCachedVerifiedEpCount(resolvedAnimeId);
+    if (cachedVerified) {
+      setVerifiedEpState(cachedVerified);
+      setVerifyResolved(true);
+    } else if (!isOffline && shouldVerifyScraperEpisodes(anime)) {
+      if (shouldHoldUntilVerified(anime)) {
+        safetyTimer = setTimeout(() => {
+          if (!cancelled) setVerifyResolved(true);
+        }, 4500);
+      }
+      getVerifiedEpisodeCount(anime, { airedHint: getAiredEpisodeCount(anime) })
+        .then((res) => {
+          if (cancelled) return;
+          if (safetyTimer) clearTimeout(safetyTimer);
+          setVerifyResolved(true);
+          if (res?.confident && typeof res.verifiedEpisodes === 'number') {
+            setVerifiedEpState({
+              animeId: resolvedAnimeId,
+              count: res.verifiedEpisodes,
+              episodes: Array.isArray(res.episodes) ? res.episodes : null,
+              confident: true,
+            });
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (safetyTimer) clearTimeout(safetyTimer);
+          setVerifyResolved(true);
+        });
+    } else {
+      setVerifyResolved(true);
+    }
+
     const onDiscovered = (e) => {
       const d = e?.detail;
       if (d && String(d.animeId) === String(resolvedAnimeId) && Number(d.count) > 0) {
         setDiscoveredEpCount(prev => (Number(d.count) > prev ? Number(d.count) : prev));
       }
     };
+    const onVerified = (e) => {
+      const d = e?.detail;
+      if (d && String(d.animeId) === String(resolvedAnimeId) && d.confident && typeof d.count === 'number') {
+        setVerifiedEpState(d);
+        setVerifyResolved(true);
+      }
+    };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('anime:discovered_eps', onDiscovered);
+      window.addEventListener('anime:verified_eps', onVerified);
       return () => {
+        cancelled = true;
+        if (safetyTimer) clearTimeout(safetyTimer);
         if (typeof window.removeEventListener === 'function') {
           window.removeEventListener('anime:discovered_eps', onDiscovered);
+          window.removeEventListener('anime:verified_eps', onVerified);
         }
       };
     }
-  }, [resolvedAnimeId, servers.length]);
+    return () => {
+      cancelled = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+    };
+  }, [resolvedAnimeId, servers.length, isOffline, anime]);
 
   const totalEpisodes = useMemo(() => {
     if (isOffline) return Math.max(1, offlineEpNums.length);
     const aired = getAiredEpisodeCount(anime);
+    const activeVerified = (verifiedEpState?.animeId === (anime?.id || resolvedAnimeId) && verifiedEpState?.confident)
+      ? verifiedEpState
+      : null;
+    if (activeVerified) {
+      const eff = computeEffectiveEpisodeCount({
+        anime: anime || { id: resolvedAnimeId },
+        officialAired: aired || anime?.episodes || 0,
+        verifiedState: activeVerified,
+      });
+      return Math.max(1, eff);
+    }
+    if (!verifyResolved && shouldHoldUntilVerified(anime)) {
+      const safeCap = aired || anime?.episodes || currentEp;
+      return Math.max(1, Math.min(safeCap, Math.max(currentEp, discoveredEpCount || currentEp)));
+    }
     const fb = discoveredEpCount > 0 ? discoveredEpCount : (aired > 0 ? 0 : metaMaxEp);
     return Math.max(1, aired || 0, fb || 0, (!anime?.status && anime?.episodes) ? anime.episodes : 0, currentEp);
-  }, [isOffline, offlineEpNums.length, anime, discoveredEpCount, metaMaxEp, currentEp]);
+  }, [isOffline, offlineEpNums.length, anime, resolvedAnimeId, verifiedEpState, verifyResolved, discoveredEpCount, metaMaxEp, currentEp]);
 
   const allEps = useMemo(() => {
     if (isOffline) return offlineEpNums.length > 0 ? offlineEpNums : [currentEp];
+    const activeVerified = (verifiedEpState?.animeId === (anime?.id || resolvedAnimeId) && verifiedEpState?.confident)
+      ? verifiedEpState
+      : null;
+    if (activeVerified && Array.isArray(activeVerified.episodes) && activeVerified.episodes.length > 0) {
+      const list = activeVerified.episodes
+        .map(Number)
+        .filter(n => Number.isInteger(n) && n >= 1 && n <= totalEpisodes)
+        .sort((a, b) => a - b);
+      if (list.length > 0) return Array.from(new Set(list));
+    }
     return Array.from({ length: totalEpisodes }, (_, i) => i + 1);
-  }, [isOffline, offlineEpNums, currentEp, totalEpisodes]);
+  }, [isOffline, offlineEpNums, currentEp, totalEpisodes, verifiedEpState, anime?.id, resolvedAnimeId]);
   const [visiblePage, setVisiblePage] = useState(() => {
     const initIdx = isOffline ? Math.max(0, offlineEpNums.indexOf(startEp)) : Math.max(0, startEp - 1);
     return Math.floor(initIdx / EP_PAGE_SIZE);
@@ -706,6 +806,20 @@ export default function PlayerScreen({ route, navigation }) {
 
   const hasEnglishDub = actualDubServers.length > 0 || (isEpDubAvailable === true && checkAnimeDubFromCache(anime, currentEp) !== false);
 
+  const actualSubServers = useMemo(() => {
+    const src = subServers?.length ? subServers : servers.filter(s => (s.type || 'sub') === 'sub');
+    return src.filter(s => !s.isPlaceholder && (s.embedUrl || s.videoUrl));
+  }, [subServers, servers]);
+
+  const hasSubTrack = useMemo(() => {
+    if (actualSubServers.length > 0) return true;
+    if (servers.length === 0) return true;
+    if (isScraping && audioTrack === 'sub') return true;
+    return false;
+  }, [actualSubServers.length, servers.length, isScraping, audioTrack]);
+
+  const canSwitchAudio = hasSubTrack && hasEnglishDub;
+
   const trackServerList = useMemo(() => {
     const raw = audioTrack === 'dub' ? (actualDubServers.length ? actualDubServers : dubServers) : subServers;
     const list = raw?.length ? raw : servers.filter(s => (s.type || 'sub') === audioTrack);
@@ -716,12 +830,12 @@ export default function PlayerScreen({ route, navigation }) {
 
   // Clean horizontal slide for Subtitled (SUB) / Dubbed (DUB) toggle on UI thread
   const pillHalfW = segTrackWidth > 10 ? (segTrackWidth - 6) * 0.5 : (dims.width - 38) * 0.5;
-  const initialAudioX = audioTrack === 'dub' && hasEnglishDub ? Math.max(0, pillHalfW) : 0;
+  const initialAudioX = canSwitchAudio && audioTrack === 'dub' ? Math.max(0, pillHalfW) : 0;
   const audioPillX = useSharedValue(initialAudioX);
   const hasAudioPillInitRef = useRef(false);
 
   useEffect(() => {
-    const targetX = audioTrack === 'dub' && hasEnglishDub ? Math.max(0, pillHalfW) : 0;
+    const targetX = canSwitchAudio && audioTrack === 'dub' ? Math.max(0, pillHalfW) : 0;
     cancelAnimation(audioPillX);
     if (!hasAudioPillInitRef.current) {
       audioPillX.value = targetX;
@@ -731,10 +845,10 @@ export default function PlayerScreen({ route, navigation }) {
       return;
     }
     audioPillX.value = withTiming(targetX, { duration: 250, easing: COLOROS_EASE_OUT });
-  }, [audioTrack, hasEnglishDub, pillHalfW, segTrackWidth, audioPillX]);
+  }, [audioTrack, canSwitchAudio, pillHalfW, segTrackWidth, audioPillX]);
 
   const audioIndicatorStyle = useAnimatedStyle(() => ({
-    transform: hasEnglishDub ? [{ translateX: audioPillX.value }] : [],
+    transform: canSwitchAudio ? [{ translateX: audioPillX.value }] : [],
   }));
 
   const activeOfflineDownload = useMemo(() => {
@@ -760,7 +874,7 @@ export default function PlayerScreen({ route, navigation }) {
     if (audioTrack === trk && currentPlayingTrack === trk && activeUrl) return;
 
     haptic.selection();
-    setSessionPreferredTrack(trk);
+    setSessionPreferredTrack(trk, true);
 
     const live = livePlaybackRef.current;
     if (live.ep === currentEp && live.time > 2) {
@@ -802,6 +916,10 @@ export default function PlayerScreen({ route, navigation }) {
     const subList = subServers.length > 0
       ? subServers
       : servers.filter(s => (s.type || 'sub') === 'sub' && (s.embedUrl || s.videoUrl));
+    if (subList.length === 0 && !isScraping) {
+      showToast?.(`Subtitled stream is not available for Episode ${currentEp}`);
+      return;
+    }
     if (subList.length > 0) {
       const curFam = (activeServer?.family || getServerFamily(activeServer) || '').toLowerCase();
       const curNameLow = (activeServer?.name || activeName || '').toLowerCase();
@@ -1047,7 +1165,7 @@ export default function PlayerScreen({ route, navigation }) {
                   accentColor={accentColor}
                   onPress={() => handleAudioTrackChange('dub')}
                 />
-              ) : audioTrack === 'dub' ? (
+              ) : hasSubTrack && actualSubServers.length > 0 && audioTrack === 'dub' ? (
                 <PremiumButton
                   title="Try SUB"
                   variant="glass"
@@ -1191,8 +1309,8 @@ export default function PlayerScreen({ route, navigation }) {
                     backgroundColor: accentColor,
                     borderColor: shiftHexColor(accentColor, 0.36),
                     width: segTrackWidth > 10
-                      ? (hasEnglishDub ? (segTrackWidth - 6) * 0.5 : (segTrackWidth - 6))
-                      : (hasEnglishDub ? '49%' : '98%'),
+                      ? (canSwitchAudio ? (segTrackWidth - 6) * 0.5 : (segTrackWidth - 6))
+                      : (canSwitchAudio ? '49%' : '98%'),
                   },
                   audioIndicatorStyle,
                 ]}
@@ -1211,22 +1329,26 @@ export default function PlayerScreen({ route, navigation }) {
                   style={styles.audioSegmentSpecular}
                 />
               </Animated.View>
-              <SpringPressable
-                scaleTo={0.96}
-                style={styles.audioSegmentBtn}
-                onPress={() => handleAudioTrackChange('sub')}
-              >
-                <Text style={[styles.audioSegmentText, audioTrack === 'sub' && { color: '#fff' }]}>
-                  Subtitled (SUB)
-                </Text>
-              </SpringPressable>
+              {hasSubTrack ? (
+                <SpringPressable
+                  scaleTo={canSwitchAudio ? 0.96 : 1}
+                  disabled={!canSwitchAudio}
+                  style={styles.audioSegmentBtn}
+                  onPress={() => canSwitchAudio && handleAudioTrackChange('sub')}
+                >
+                  <Text style={[styles.audioSegmentText, (audioTrack === 'sub' || !canSwitchAudio) && { color: '#fff' }]}>
+                    Subtitled (SUB)
+                  </Text>
+                </SpringPressable>
+              ) : null}
               {hasEnglishDub ? (
                 <SpringPressable
-                  scaleTo={0.96}
+                  scaleTo={canSwitchAudio ? 0.96 : 1}
+                  disabled={!canSwitchAudio}
                   style={styles.audioSegmentBtn}
-                  onPress={() => handleAudioTrackChange('dub')}
+                  onPress={() => canSwitchAudio && handleAudioTrackChange('dub')}
                 >
-                  <Text style={[styles.audioSegmentText, audioTrack === 'dub' && { color: '#fff' }]}>
+                  <Text style={[styles.audioSegmentText, (audioTrack === 'dub' || !canSwitchAudio) && { color: '#fff' }]}>
                     Dubbed (DUB)
                   </Text>
                 </SpringPressable>
@@ -1278,7 +1400,7 @@ export default function PlayerScreen({ route, navigation }) {
                             setEpisodeProgress(resolvedAnimeId, currentEp, live.time, live.dur);
                           }
                         }
-                        setSessionPreferredTrack(srvTrackType);
+                        setSessionPreferredTrack(srvTrackType, true);
                         setOptimisticServer({ name: srv.name, type: srvTrackType });
                         selectServer(srv, servers, true);
                       }}

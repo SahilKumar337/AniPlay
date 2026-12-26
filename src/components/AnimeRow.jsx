@@ -17,7 +17,7 @@ import { PremiumPill } from './PremiumUI.jsx';
 import { useThemeApp } from '../context/AppContext.jsx';
 import { useResponsiveLayout } from '../utils/responsive.js';
 import { prefetchAnimeCovers } from '../utils/imagePrefetch.js';
-import { isAnimeUnreleased } from '../utils/animeStreamUtils.js';
+import { isAnimeUnreleased, readCachedVerifiedEpCount } from '../utils/animeStreamUtils.js';
 import { COLORS, LIGHT_COLORS, getThemePalette, TYPE } from '../constants/theme.js';
 
 const keyExtractorRow = (item, idx) => String(item?.id || `row_${idx}`);
@@ -100,7 +100,11 @@ function AnimeRow({
   const renderItem = useCallback(
     ({ item, index }) => {
       const unreleased = isAnimeUnreleased(item);
-      const epVal = unreleased ? 0 : (item._latestEp ?? item.latestEpisode ?? item.nextAiringEpisode?.episode - 1);
+      const rawEpVal = unreleased ? 0 : (item._latestEp ?? item.latestEpisode ?? item.nextAiringEpisode?.episode - 1);
+      const verified = !unreleased ? readCachedVerifiedEpCount(item?.id, 6 * 3600_000) : null;
+      const epVal = (verified?.confident && typeof verified.count === 'number')
+        ? (rawEpVal > 0 ? Math.min(rawEpVal, verified.count) : verified.count)
+        : rawEpVal;
       const badgeText = showEpBadge && !unreleased && epVal && epVal > 0 ? `EP ${epVal}` : null;
       return (
         <AnimeCard

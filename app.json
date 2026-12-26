@@ -3,7 +3,7 @@
     "name": "AniPlay",
     "slug": "aniplay",
     "scheme": "aniplay",
-    "version": "5.1.0",
+    "version": "5.2.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -13,7 +13,7 @@
     },
     "android": {
       "package": "com.aniplay.aniplay",
-      "versionCode": 510,
+      "versionCode": 522,
       "adaptiveIcon": {
         "backgroundColor": "#04040a",
         "foregroundImage": "./assets/android-icon-foreground.png"

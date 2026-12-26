@@ -218,7 +218,13 @@ export function DownloadServerSheet({ data, onSelectServer, onClose }) {
   const all = viewData?.servers || [];
   const subList = sortServers(all.filter(s => (s.type || 'sub') === 'sub'));
   const dubList = sortServers(all.filter(s => s.type === 'dub'));
-  const shown = track === 'dub' && dubList.length > 0 ? dubList : subList;
+  const isLoaded = !viewData?.loading;
+  const showSubToggle = !isLoaded || subList.length > 0 || dubList.length === 0;
+  const showDubToggle = !isLoaded ? dubList.length > 0 : dubList.length > 0;
+  const effectiveTrack = (track === 'dub' && dubList.length === 0 && subList.length > 0)
+    ? 'sub'
+    : ((track === 'sub' && subList.length === 0 && dubList.length > 0) ? 'dub' : track);
+  const shown = effectiveTrack === 'dub' && dubList.length > 0 ? dubList : (subList.length > 0 ? subList : dubList);
 
   return (
     <FastSheetModal visible={Boolean(data)} onRequestClose={onClose}>
@@ -246,39 +252,43 @@ export function DownloadServerSheet({ data, onSelectServer, onClose }) {
                   },
                 ]}
               >
-                <SpringPressable
-                  scaleTo={0.97}
-                  onPress={() => setTrack('sub')}
-                  style={[styles.trackBtn, track === 'sub' && { overflow: 'hidden', backgroundColor: accentColor }]}
-                >
-                  {track === 'sub' ? (
-                    <LinearGradient
-                      colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
-                      start={{ x: 0.5, y: 0 }}
-                      end={{ x: 0.5, y: 1 }}
-                      style={StyleSheet.absoluteFill}
-                      pointerEvents="none"
-                    />
-                  ) : null}
-                  <Text style={[TYPE.badge, { color: track === 'sub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>SUB</Text>
-                </SpringPressable>
-                <SpringPressable
-                  scaleTo={0.97}
-                  disabled={dubList.length === 0}
-                  onPress={() => dubList.length > 0 && setTrack('dub')}
-                  style={[styles.trackBtn, track === 'dub' && { overflow: 'hidden', backgroundColor: accentColor }, dubList.length === 0 && { opacity: 0.35 }]}
-                >
-                  {track === 'dub' ? (
-                    <LinearGradient
-                      colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
-                      start={{ x: 0.5, y: 0 }}
-                      end={{ x: 0.5, y: 1 }}
-                      style={StyleSheet.absoluteFill}
-                      pointerEvents="none"
-                    />
-                  ) : null}
-                  <Text style={[TYPE.badge, { color: track === 'dub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>DUB</Text>
-                </SpringPressable>
+                {showSubToggle ? (
+                  <SpringPressable
+                    scaleTo={0.97}
+                    onPress={() => setTrack('sub')}
+                    style={[styles.trackBtn, effectiveTrack === 'sub' && { overflow: 'hidden', backgroundColor: accentColor }]}
+                  >
+                    {effectiveTrack === 'sub' ? (
+                      <LinearGradient
+                        colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
+                        start={{ x: 0.5, y: 0 }}
+                        end={{ x: 0.5, y: 1 }}
+                        style={StyleSheet.absoluteFill}
+                        pointerEvents="none"
+                      />
+                    ) : null}
+                    <Text style={[TYPE.badge, { color: effectiveTrack === 'sub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>SUB</Text>
+                  </SpringPressable>
+                ) : null}
+                {showDubToggle ? (
+                  <SpringPressable
+                    scaleTo={0.97}
+                    disabled={dubList.length === 0}
+                    onPress={() => dubList.length > 0 && setTrack('dub')}
+                    style={[styles.trackBtn, effectiveTrack === 'dub' && { overflow: 'hidden', backgroundColor: accentColor }, dubList.length === 0 && { opacity: 0.35 }]}
+                  >
+                    {effectiveTrack === 'dub' ? (
+                      <LinearGradient
+                        colors={[shiftHexColor(accentColor, 0.16), accentColor, shiftHexColor(accentColor, -0.18)]}
+                        start={{ x: 0.5, y: 0 }}
+                        end={{ x: 0.5, y: 1 }}
+                        style={StyleSheet.absoluteFill}
+                        pointerEvents="none"
+                      />
+                    ) : null}
+                    <Text style={[TYPE.badge, { color: effectiveTrack === 'dub' ? theme.onAccent : theme.textSecondary, fontSize: 10.5 }]}>DUB</Text>
+                  </SpringPressable>
+                ) : null}
               </View>
               <FloatingCircleButton
                 isDarkMode={isDarkMode}
@@ -303,7 +313,10 @@ export function DownloadServerSheet({ data, onSelectServer, onClose }) {
                 <SpringPressable
                   key={`${srv.name}_${idx}`}
                   scaleTo={0.98}
-                  onPress={() => onSelectServer?.(srv, all)}
+                  onPress={() => {
+                    if (!data || !viewData?.episode) return;
+                    onSelectServer?.(srv, all, viewData.episode);
+                  }}
                   style={[
                     styles.srvRow,
                     {

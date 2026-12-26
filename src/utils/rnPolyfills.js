@@ -28,6 +28,7 @@ const PRIORITY_LS_PREFIXES = [
   'aniplay_welcome_',
   'aniplay_first_launch_',
   'aniplay_cache_',
+  'verified_ep_count_',
 ];
 
 function isPriorityStorageKey(rawKey) {

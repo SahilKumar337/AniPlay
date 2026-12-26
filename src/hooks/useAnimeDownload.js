@@ -215,6 +215,7 @@ export function useAnimeDownload(anime, showToast) {
 
   const startDownload = useCallback(async (epNum, selectedServer, allServers = null) => {
     setServerPickerData(null);
+    if (!anime?.id || !epNum || !selectedServer) return;
     downloadCancelledRef.current = false;
     abortControllerRef.current = new AbortController();
     const isCancelled = () => downloadCancelledRef.current || abortControllerRef.current?.signal?.aborted;

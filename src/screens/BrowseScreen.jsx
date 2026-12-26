@@ -63,7 +63,7 @@ const BROWSE_ITEM_SEPARATOR = () => <View style={{ height: 10 }} />;
 const keyExtractorBrowse = (item) => String(item.id);
 
 const GENRES = [
-  'Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror',
+  'Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Harem', 'Horror',
   'Isekai', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery', 'Psychological',
   'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller',
 ];
@@ -115,6 +115,8 @@ export default function BrowseScreen() {
   const listReady = useTransitionSettled(navigation, 480);
   const { insets, padH, isNarrow, stackBottomPad } = useResponsiveLayout();
   const { isDarkMode, accentColor, showToast } = useThemeApp();
+  const adultMode = true;
+  const availableGenres = useMemo(() => [...GENRES, 'Hentai'], []);
   const { recentlyViewed } = useRecentlyViewedApp();
   const recentRef = useRef(recentlyViewed);
   recentRef.current = recentlyViewed;
@@ -136,7 +138,7 @@ export default function BrowseScreen() {
   const [draftStatus, setDraftStatus] = useState(null);
   const [draftSort, setDraftSort] = useState('POPULARITY_DESC');
 
-  const initialCacheKey = makeBrowseCacheKey({ mode, sort: 'POPULARITY_DESC' });
+  const initialCacheKey = makeBrowseCacheKey({ mode, sort: 'POPULARITY_DESC', adult: adultMode });
   const initialBrowseMem = useMemo(() => {
     const hit = getSessionBrowse(initialCacheKey);
     if (hit) return hit;
@@ -247,6 +249,7 @@ export default function BrowseScreen() {
       format: selectedFormat,
       status: selectedStatus,
       sort: selectedSort,
+      adult: adultMode,
     });
 
     if (pageNum === 1 && !append && !force) {
@@ -306,7 +309,7 @@ export default function BrowseScreen() {
           const base = await getTrending(pageNum, 24, ctrl.signal, force);
           list = rankAnimeByKnn(base, recentRef.current);
         } else {
-          const res = await searchAnime(null, pageNum, 24, null, null, null, 'POPULARITY_DESC', ctrl.signal, force);
+          const res = await searchAnime(null, pageNum, 24, null, null, null, 'POPULARITY_DESC', ctrl.signal, force, adultMode);
           const extracted = extractRows(res, 24);
           list = extracted.rows;
           nextFlag = extracted.hasNextPage;
@@ -326,7 +329,8 @@ export default function BrowseScreen() {
           effStatus,
           effSort,
           ctrl.signal,
-          force
+          force,
+          adultMode
         );
         const extracted = extractRows(res, 24);
         list = extracted.rows;
@@ -334,7 +338,7 @@ export default function BrowseScreen() {
         if (q && list.length > 0 && pageNum === 1) {
           list = searchAndRankAnime(q, list);
         } else if (!q && !mode && list.length > 0 && recentRef.current?.length > 0 && pageNum === 1) {
-          try { list = rankAnimeByKnn(list, recentRef.current); } catch (_) {}
+          try { list = rankAnimeByKnn(list, recentRef.current); } catch (_) { }
         }
       }
 
@@ -349,16 +353,16 @@ export default function BrowseScreen() {
         const nextList = !append
           ? (list || [])
           : (() => {
-              const seen = new Set(prev.map(x => String(x.id)));
-              const merged = [...prev];
-              (list || []).forEach(x => {
-                if (x && !seen.has(String(x.id))) {
-                  seen.add(String(x.id));
-                  merged.push(x);
-                }
-              });
-              return merged;
-            })();
+            const seen = new Set(prev.map(x => String(x.id)));
+            const merged = [...prev];
+            (list || []).forEach(x => {
+              if (x && !seen.has(String(x.id))) {
+                seen.add(String(x.id));
+                merged.push(x);
+              }
+            });
+            return merged;
+          })();
         setSessionBrowse(cacheKey, nextList, finalMore, pageNum);
         return nextList;
       });
@@ -389,6 +393,7 @@ export default function BrowseScreen() {
       format: selectedFormat,
       status: selectedStatus,
       sort: selectedSort,
+      adult: adultMode,
     });
     const memHit = getSessionBrowse(cacheKey);
     if (memHit) {
@@ -786,7 +791,7 @@ export default function BrowseScreen() {
             <View style={{ gap: 8 }}>
               <Text style={[styles.groupLabel, { color: theme.textSecondary }]}>GENRE</Text>
               <View style={styles.genreGrid2Col}>
-                {GENRES.map(g => {
+                {availableGenres.map(g => {
                   const active = draftGenres.includes(g);
                   return (
                     <SpringPressable

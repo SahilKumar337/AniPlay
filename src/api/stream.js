@@ -324,8 +324,6 @@ const KNOWN_SERVER_PLACEHOLDERS = [
 export const KNOWN_ADULT_SERVER_PLACEHOLDERS = [
   { name: 'HStream-HD', type: 'sub', isPlaceholder: true },
   { name: 'HentaiCity', type: 'sub', isPlaceholder: true },
-  { name: 'HStream-HD (DUB)', type: 'dub', isPlaceholder: true },
-  { name: 'HentaiCity (DUB)', type: 'dub', isPlaceholder: true },
 ];
 
 /**
@@ -479,6 +477,8 @@ export function getCachedServers(anime, episode) {
         if (sessionDeadServerKeys.has(sKey)) return false;
         // Purge any legacy Hindi servers completely
         if (s.type === 'hindi' || s.isHindi || n.includes('hindi') || n.includes('dekho') || n.includes('salt') || (s.family || '').startsWith('hindi_')) return false;
+        // Purge legacy duplicated fake (DUB) entries cached by older adult scrapers
+        if ((n.includes('hstream') || n.includes('hentaicity')) && (s.type || '').toLowerCase() === 'dub' && !/\b(eng(?:lish)?\s*dub(?:bed)?|dubbed|dub)\b/i.test(`${s.embedUrl || ''} ${s.videoUrl || ''}`)) return false;
 
         // Purge expired signed CDN tokens
         const expMatch = u.match(/[?&]expires=(\d+)/i) || u.match(/[?&]exp=(\d+)/i);
@@ -1855,7 +1855,7 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
       };
       const edgeLookupTask = (async () => {
         try {
-          const cloudData = await getCloudStream(anime.id, episode, primaryTitle, { allTitles: edgeAllTitles, targetMeta: cloudTargetMeta });
+          const cloudData = await getCloudStream(anime.id, episode, primaryTitle, null, { allTitles: edgeAllTitles, targetMeta: cloudTargetMeta });
           if (!cloudData?.servers?.length) return null;
 
           console.log(`[ClientEngine] ⚡ Cloudflare Edge Stream Hit for anime ${anime.id} ep ${episode} (${cloudData.servers.length} servers)`);
@@ -1917,6 +1917,8 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
                 displayName: sName,
                 videoUrl: sVideo,
                 subtitles: sSubs,
+                introInterval: s.introInterval || cloudData.introInterval || cloudData.skip?.intro || null,
+                outroInterval: s.outroInterval || cloudData.outroInterval || cloudData.skip?.outro || null,
                 referer: s.referer || defaultRef,
                 isHLS: sHls,
                 family: sFamily
@@ -2040,7 +2042,6 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
     if (titles.length === 0) throw new Error('No anime title available');
 
     const isAdultAnime = checkIsAdultAnime(anime);
-    const isAdultMode = typeof localStorage === 'undefined' || localStorage.getItem('anilab_adult_mode') !== 'false';
 
     const combinedServers = [...initialEdgeServers];
     const errors = [];
@@ -2161,11 +2162,14 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
           const baseName = s.name.replace(/\s*\(DUB\)\s*/i, '').trim().split(' ')[0];
           const sNameLow = (s.name || '').toLowerCase();
 
-          // 🔞 Adult vs Mainstream strict server isolation
-          if (isAdultAnime) {
+          // Adult vs Mainstream isolation: keep explicit Hentai on adult servers,
+          // while allowing Ecchi/TV shows with AniList isAdult:true (e.g. Interspecies Reviewers)
+          // to play on mainstream servers when Adult Mode is ON.
+          const isExplicitHentaiSrv = Array.isArray(anime.genres) && anime.genres.some(g => typeof g === 'string' && /hentai/i.test(g));
+          if (isAdultAnime && isExplicitHentaiSrv) {
             const isAdultServer = sNameLow.includes('hstream') || sNameLow.includes('hentaicity') || sNameLow.includes('hentai');
             if (!isAdultServer) return;
-          } else {
+          } else if (!isAdultAnime) {
             const isAdultServer = sNameLow.includes('hstream') || sNameLow.includes('hentaicity');
             if (isAdultServer) return;
           }
@@ -2444,10 +2448,28 @@ export async function getAniNekoServers(anime, episode, onServersFound, onlyNeko
       }
     };
 
-    // ── 🔞 Adult / Hentai anime disabled ──
+    // ── Adult (18+) anime always unlocked (explicit Hentai routes to adult hosts; Ecchi/TV uses mainstream) ──
     if (isAdultAnime) {
-      console.warn('[ClientEngine] Adult/Hentai anime playback is currently disabled.');
-      throw new Error('ADULT_CONTENT_DISABLED: Adult (18+) content is currently disabled in the app.');
+      const isExplicitHentai =
+        String(anime.id) === '2697' ||
+        (Array.isArray(anime.genres) && anime.genres.some(g => typeof g === 'string' && /hentai/i.test(g)));
+      if (isExplicitHentai) {
+        const adultPromises = [
+          runWithTimeout(tryScraper(scrapeHStream, 'HStream', ['HStream-HD']), getAdaptiveTimeout(10000), 'HStream').catch(() => null),
+          runWithTimeout(tryScraper(scrapeHentaiCity, 'HentaiCity', ['HentaiCity']), getAdaptiveTimeout(10000), 'HentaiCity').catch(() => null),
+        ];
+        const adultResults = await Promise.allSettled(adultPromises);
+        const finalAdultServers = [...combinedServers];
+        if (finalAdultServers.length > 0) {
+          saveCachedServers(anime, episode, finalAdultServers, false);
+          if (onServersFound) {
+            onServersFound(finalAdultServers, true);
+          }
+          return { servers: finalAdultServers, isPartial: false, errors, adult: true, results: adultResults };
+        }
+      }
+      // Non-Hentai isAdult TV/Ecchi (e.g. Interspecies Reviewers) or fallback when adult hosts return 0:
+      // continue directly into the mainstream Worker + AniKoto + MegaVid pipeline below!
     }
 
     // ── Mainstream Non-Adult Anime Scraper Pipeline (Primary/Backup Tier System) ──

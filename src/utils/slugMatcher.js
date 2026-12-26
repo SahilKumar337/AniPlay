@@ -135,6 +135,8 @@ function ensureSlugCatalog() {
 export function norm(s) {
   if (!s || typeof s !== 'string') return '';
   return s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/&#0*39;/g, "'")
     .replace(/&#8217;/g, "'")
@@ -836,7 +838,8 @@ export const INDUSTRY_MAPPINGS = {
   '55791':  { neko: 'oshi-no-ko-season-2', waves: 'oshi-no-ko-2nd-season-19252', anikoto: 'my-star-season-2-cwjwu', anikotoId: '6328' }, // MAL
   '21202': { neko: 'konosuba-gods-blessing-on-this-wonderful-world' },
   '21699': { neko: 'konosuba-gods-blessing-on-this-wonderful-world-2' },
-  '146984': { neko: 'konosuba-gods-blessing-on-this-wonderful-world-3' },
+  '146984': { anikoto: 'attack-on-titan-the-final-season-part-3-cctvq', anikotoId: '6476' },
+  '162314': { anikoto: 'attack-on-titan-the-final-season-part-3-cctvq', anikotoId: '6476' },
 
   // Classics & Legendary Masterpieces
   '1': { neko: 'cowboy-bebop', waves: 'cowboy-bebop-414', anikoto: 'cowboy-bebop-kb7hu' },

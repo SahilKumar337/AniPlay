@@ -42,3 +42,15 @@ npm-debug.*
 yarn-debug.*
 yarn-error.*
 .DS_Store
+
+# Allow only secret-free static catalog CI scripts
+slug-server/*
+!slug-server/package.json
+!slug-server/wrangler.toml
+!slug-server/scripts/
+slug-server/scripts/*
+!slug-server/scripts/hydrate_archive_from_pages.mjs
+!slug-server/scripts/export_d1_archive.mjs
+!slug-server/scripts/backfill_archive_details.mjs
+!slug-server/scripts/build_static_catalog.mjs
+

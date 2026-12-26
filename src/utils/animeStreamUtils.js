@@ -1,4 +1,5 @@
 import { fetchM3U8Playlist, getServerSortPriority, isStreamUrlDead } from '../api/stream.js';
+import { getCdnHealthPenalty } from './slugMapClient.js';
 
 export function getCdnHost(url) {
   if (!url || typeof url !== 'string') return '';
@@ -187,6 +188,7 @@ export function getCanonicalFamilyRank(family, isHindi = false) {
     if (family === 'hindi_dekho') return 3;
     return 4;
   }
+  if (family === 'hstream') return 1;
   if (family === 'waves') return 1;
   if (family === 'anihd') return 2;
   return 3;
@@ -250,7 +252,10 @@ export const sortServers = (list, isScrapingActive = false) => {
       const bDirect = (bUrlLow.includes('.m3u8') && !bUrlLow.includes('proxy/placeholder') && !bUrlLow.includes('megaplay.buzz/stream/') && !bUrlLow.includes('vidtube.site/stream/') && !bUrlLow.includes('tiktokcdn.com')) ? 0 : 1;
       if (aDirect !== bDirect) return aDirect - bDirect;
 
-      // 2. Penalize noticeably slow backup CDNs (e.g. veloxcdn ~550ms TTFB) behind fast mirrors (nekotube/crystaldrift)
+      // 2. Penalize unhealthy / stalling CDNs (502/timeout telemetry + Worker QoE + known slow mirrors)
+      const qoeDelta = getCdnHealthPenalty(a) - getCdnHealthPenalty(b);
+      if (Math.abs(qoeDelta) >= 0.45) return qoeDelta;
+
       const cdnTier = (u) => {
         if (!u || !u.includes('.m3u8')) return 1;
         if (u.includes('tiktokcdn.com')) return 4;
@@ -260,6 +265,8 @@ export const sortServers = (list, isScrapingActive = false) => {
       const aTier = cdnTier(aUrlLow);
       const bTier = cdnTier(bUrlLow);
       if (aTier !== bTier) return aTier - bTier;
+
+      if (Math.abs(qoeDelta) >= 0.1) return qoeDelta;
 
       // 3. Cloud Edge preference
       const aCloud = (a.name || '').includes('Cloud Edge') || (a.originalName || '').includes('Cloud Edge') ? 0 : 1;
@@ -465,6 +472,17 @@ export function isRecentTheatricalMoviePendingDigital(anime) {
 }
 
 /**
+ * Returns true for explicit Hentai-genre titles (hosted on dedicated adult scrapers rather
+ * than mainstream AniKoto/AniNeko/HiAnime servers). Non-Hentai Ecchi/TV isAdult titles
+ * like Interspecies Reviewers remain false so they use mainstream verification.
+ */
+export function isExplicitHentaiAnime(anime) {
+  if (!anime) return false;
+  if (String(anime.id) === '2697') return true;
+  return Array.isArray(anime.genres) && anime.genres.some(g => typeof g === 'string' && /hentai/i.test(g));
+}
+
+/**
  * Returns true only when an anime could legitimately have zero online
  * streams yet (a recent theatrical movie pending digital release, or a
  * brand-new release within 60 days that still has <= 1 aired episode and no
@@ -474,6 +492,7 @@ export function isRecentTheatricalMoviePendingDigital(anime) {
 export function shouldCheckPrePlayAvailability(anime) {
   if (!anime?.id) return false;
   if (isAnimeUnreleased(anime)) return false;
+  if (isExplicitHentaiAnime(anime)) return false;
   if (isRecentTheatricalMoviePendingDigital(anime)) return true;
 
   if (Array.isArray(anime.streamingEpisodes) && anime.streamingEpisodes.length > 0) {
@@ -1513,6 +1532,115 @@ export function checkAnimeDubFromCache(anime, targetEp = 1) {
   return null;
 }
 
+const VERIFIED_EP_STORAGE_PREFIX = 'verified_ep_count_';
+
+/**
+ * Returns true when an anime should have its episode list verified against scraping servers.
+ * Applies to all released multi-episode/non-movie anime so un-uploaded episodes are hidden everywhere.
+ */
+export function shouldVerifyScraperEpisodes(anime) {
+  if (!anime?.id) return false;
+  if (isAnimeUnreleased(anime)) return false;
+  if (anime.format === 'MOVIE') return false;
+  if (isExplicitHentaiAnime(anime)) return false;
+  return true;
+}
+
+/**
+ * Returns true when DetailScreen should briefly wait for scraper verification before
+ * revealing episodes (RELEASING / HIATUS / recently finished titles where episode counts lag AniList).
+ * Older completed FINISHED titles render at 0ms while still running background verification.
+ */
+export function shouldHoldUntilVerified(anime) {
+  if (!shouldVerifyScraperEpisodes(anime)) return false;
+  if (anime.status === 'RELEASING' || anime.status === 'HIATUS') return true;
+  if (anime.status === 'FINISHED') {
+    const endY = Number(anime.endDate?.year);
+    if (endY) {
+      const endM = Number(anime.endDate?.month) || 1;
+      const endD = Number(anime.endDate?.day) || 28;
+      const endMs = new Date(endY, endM - 1, endD).getTime();
+      if (Number.isFinite(endMs) && Date.now() - endMs <= 60 * 86_400_000) {
+        return true;
+      }
+    } else if (!anime.episodes || anime.episodes <= 26) {
+      const stY = Number(anime.startDate?.year);
+      if (!stY) return true;
+      const stM = Number(anime.startDate?.month) || 1;
+      const stD = Number(anime.startDate?.day) || 1;
+      const stMs = new Date(stY, stM - 1, stD).getTime();
+      if (!Number.isFinite(stMs) || Date.now() - stMs <= 150 * 86_400_000) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function readCachedVerifiedEpCount(anilistId, maxAgeMs = null, allowStaleLagging = false) {
+  if (!anilistId) return null;
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(`${VERIFIED_EP_STORAGE_PREFIX}${anilistId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.count !== 'number' || !parsed.confident) return null;
+    const age = Date.now() - Number(parsed.checkedAt || 0);
+    const defaultTtl = Number(parsed.ttlMs) > 0 ? Number(parsed.ttlMs) : 15 * 60 * 1000;
+    const baseTtl = maxAgeMs != null ? maxAgeMs : defaultTtl;
+    const effectiveTtl = allowStaleLagging
+      ? baseTtl
+      : (parsed.count === 0 ? Math.min(baseTtl, 3 * 60 * 1000)
+        : (parsed.lagging ? Math.min(baseTtl, 5 * 60 * 1000) : baseTtl));
+    if (!Number.isFinite(age) || age > effectiveTtl) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedVerifiedEpCount(anilistId, entry) {
+  if (!anilistId || !entry || typeof entry !== 'object') return;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`${VERIFIED_EP_STORAGE_PREFIX}${anilistId}`, JSON.stringify(entry));
+    }
+  } catch {}
+}
+
+/**
+ * Computes playable episode count: caps official AniList aired count against
+ * scraper-verified episode availability when confident, while preserving already-downloaded episodes.
+ */
+export function computeEffectiveEpisodeCount({ anime, officialAired = 0, verifiedState = null, downloadedMaxEp = 0 }) {
+  if (!anime) return Math.max(0, downloadedMaxEp || 0);
+  if (isAnimeUnreleased(anime)) return Math.max(0, downloadedMaxEp || 0);
+
+  const safeOfficial = Math.max(0, Number(officialAired) || 0);
+  if (verifiedState?.confident && typeof verifiedState.count === 'number') {
+    const capped = safeOfficial > 0 ? Math.min(safeOfficial, verifiedState.count) : verifiedState.count;
+    return Math.max(0, capped, Number(downloadedMaxEp) || 0);
+  }
+  return Math.max(safeOfficial || Number(anime.episodes) || 0, Number(downloadedMaxEp) || 0);
+}
+
+/**
+ * Lightweight synchronous card helper: returns verified playable episode count when cached
+ * (caps planned/aired AniList episode counts across Home, History, and My List cards).
+ */
+export function getVerifiedDisplayEpisodeCount(anime, maxAgeMs = 12 * 60 * 60 * 1000) {
+  if (!anime?.id) return anime?.episodes || null;
+  if (isAnimeUnreleased(anime)) return null;
+  const official = getAiredEpisodeCount(anime) || Number(anime.episodes) || 0;
+  if (isExplicitHentaiAnime(anime)) return official > 0 ? official : (anime.episodes || null);
+  const cached = readCachedVerifiedEpCount(anime.id, maxAgeMs, true);
+  if (cached?.confident && typeof cached.count === 'number') {
+    if (cached.count <= 0) return official > 0 ? 0 : null;
+    return official > 0 ? Math.min(official, cached.count) : cached.count;
+  }
+  return official > 0 ? official : (anime.episodes || null);
+}
+
 export function stampAnimeDubFlags(items) {
   if (!Array.isArray(items) || items.length === 0) return items;
   for (let i = 0; i < items.length; i++) {
@@ -1526,4 +1654,52 @@ export function stampAnimeDubFlags(items) {
     } catch (_) {}
   }
   return items;
+}
+
+/**
+ * Synchronously reads verified SUB/DUB availability hints for a specific episode
+ * from the cached static catalog / Worker response (`verified_ep_count_<id>`).
+ */
+export function getEpisodeSubDubHints(animeId, episode) {
+  const unknown = { known: false, hasSub: null, hasDub: null, subOnly: false, dubOnly: false };
+  if (!animeId || !episode) return unknown;
+  const epNum = Number(episode);
+  if (!Number.isFinite(epNum) || epNum <= 0) return unknown;
+  try {
+    if (typeof localStorage === 'undefined') return unknown;
+    const raw = localStorage.getItem(`${VERIFIED_EP_STORAGE_PREFIX}${animeId}`);
+    if (!raw) return unknown;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return unknown;
+
+    const subEps = Array.isArray(parsed.subEpisodes) ? parsed.subEpisodes : null;
+    const dubEps = Array.isArray(parsed.dubEpisodes) ? parsed.dubEpisodes : null;
+    const hasSubList = Boolean(subEps && subEps.length > 0);
+    const hasDubList = Boolean(dubEps && dubEps.length > 0);
+    let hasSub = null;
+    let hasDub = null;
+
+    if (hasSubList || hasDubList) {
+      hasSub = hasSubList ? subEps.includes(epNum) : false;
+      hasDub = hasDubList ? dubEps.includes(epNum) : false;
+    } else {
+      const subMax = typeof parsed.subMaxEp === 'number' ? parsed.subMaxEp : null;
+      const dubMax = typeof parsed.dubMaxEp === 'number' ? parsed.dubMaxEp : null;
+      if ((subMax != null && subMax > 0) || (dubMax != null && dubMax > 0)) {
+        hasSub = subMax != null && subMax > 0 ? epNum <= subMax : false;
+        hasDub = dubMax != null && dubMax > 0 ? epNum <= dubMax : false;
+      }
+    }
+
+    if (hasSub === null && hasDub === null) return unknown;
+    return {
+      known: true,
+      hasSub,
+      hasDub,
+      subOnly: hasSub === true && hasDub === false,
+      dubOnly: hasSub === false && hasDub === true,
+    };
+  } catch {
+    return unknown;
+  }
 }

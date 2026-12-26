@@ -17,6 +17,7 @@ import {
   Play,
   SkipForward,
   FastForward,
+  Languages,
   SlidersHorizontal,
   Subtitles,
   Database,
@@ -335,6 +336,24 @@ export default function SettingsScreen() {
                   onValueChange={(val) => updateSettings({ autoSkipIntro: val, autoSkipExplicit: true })}
                   trackColor={{ false: theme.switchTrackOff, true: hexToRgba(accentColor, 0.55) }}
                   thumbColor={(settings.autoSkipIntro && settings.autoSkipExplicit) ? accentColor : theme.switchThumbOff}
+                />
+              </View>
+
+              <View style={styles.switchRow}>
+                <View style={styles.rowLabelWrap}>
+                  <View style={[styles.rowIconPill, { backgroundColor: 'rgba(168, 85, 247, 0.16)', borderColor: 'rgba(168, 85, 247, 0.34)' }]}>
+                    <Languages size={14} color="#c084fc" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>Auto-Select DUB</Text>
+                    <Text style={[styles.rowSub, { color: theme.textSecondary }]}>Always prefer DUB servers (falls back to SUB)</Text>
+                  </View>
+                </View>
+                <Switch
+                  value={Boolean(settings.autoSelectDub)}
+                  onValueChange={(val) => updateSettings({ autoSelectDub: val })}
+                  trackColor={{ false: theme.switchTrackOff, true: hexToRgba(accentColor, 0.55) }}
+                  thumbColor={settings.autoSelectDub ? accentColor : theme.switchThumbOff}
                 />
               </View>
 

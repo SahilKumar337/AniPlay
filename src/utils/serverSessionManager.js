@@ -14,6 +14,7 @@
 let activeWatchingAnimeId = null;
 let sessionServer = '';
 let sessionTrack = 'sub';
+let sessionTrackExplicit = false;
 
 export function startWatchingSession(animeId) {
   activeWatchingAnimeId = String(animeId || '');
@@ -35,19 +36,27 @@ export function getSessionPreferredTrack() {
   return sessionTrack || 'sub';
 }
 
-export function setSessionPreferredTrack(track) {
+export function hasExplicitSessionTrack() {
+  return sessionTrackExplicit;
+}
+
+export function setSessionPreferredTrack(track, isExplicit = false) {
   sessionTrack = (track === 'dub') ? 'dub' : 'sub';
+  if (isExplicit) {
+    sessionTrackExplicit = true;
+  }
 }
 
 /**
  * Completely clears all server and audio track selection history.
  * Resets memory state and purges any persisted server/track keys from storage
- * so the next playback session defaults to 'sub' on the default server.
+ * so the next playback session defaults to 'sub' (or Auto-Select DUB setting).
  */
 export function clearServerSelectionHistory() {
   activeWatchingAnimeId = null;
   sessionServer = '';
   sessionTrack = 'sub';
+  sessionTrackExplicit = false;
 
   if (typeof localStorage !== 'undefined') {
     try {

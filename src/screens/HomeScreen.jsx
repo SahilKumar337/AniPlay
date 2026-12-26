@@ -37,8 +37,9 @@ import {
   setSessionValue,
 } from '../utils/sessionMemory.js';
 import { rankAnimeByKnn } from '../utils/knn.js';
-import { isAnimeUnreleased, stampAnimeDubFlags } from '../utils/animeStreamUtils.js';
+import { isAnimeUnreleased, stampAnimeDubFlags, getVerifiedDisplayEpisodeCount } from '../utils/animeStreamUtils.js';
 import { prefetchAnimeCovers } from '../utils/imagePrefetch.js';
+import { fetchStaticHome } from '../utils/staticCatalog.js';
 import { useThemeApp, useRecentlyViewedApp, useAnimeProgress } from '../context/AppContext.jsx';
 import { useResponsiveLayout } from '../utils/responsive.js';
 import Header from '../components/Header.jsx';
@@ -68,7 +69,7 @@ const ContinueWatchingCard = memo(function ContinueWatchingCard({ item, onPress,
   const title = getTitle(item);
   const cover = getCover(item, 'card', cardW);
   const ep = item.lastEp || 1;
-  const totalEps = item.episodes || null;
+  const totalEps = getVerifiedDisplayEpisodeCount(item);
   const animeProgress = useAnimeProgress(item?.id);
   const progressEntry = animeProgress?.[String(ep)] || null;
   const duration = progressEntry?.duration || 0;
@@ -361,11 +362,27 @@ function HomeScreen() {
         return false;
       }
 
-      let w1 = wave1Ready ? {} : await getHomeFeedWave1(false, ctrl.signal).catch(() => ({}));
+      let staticHomeApplied = false;
+      if (!wave1Ready) {
+        const staticHome = await fetchStaticHome(ctrl.signal).catch(() => null);
+        if (ctrl.signal.aborted) return false;
+        if (staticHome && Array.isArray(staticHome.trending) && staticHome.trending.length > 0) {
+          applyFeedPatch({
+            trending: staticHome.trending,
+            airing: staticHome.airing,
+            popular: staticHome.popular,
+            topRated: staticHome.topRated,
+            movies: staticHome.movies,
+          });
+          staticHomeApplied = true;
+        }
+      }
+
+      let w1 = wave1Ready ? {} : (staticHomeApplied ? { trending: [1] } : await getHomeFeedWave1(false, ctrl.signal).catch(() => ({})));
       if (ctrl.signal.aborted) return false;
-      if (w1 && Object.keys(w1).length > 0) {
+      if (!staticHomeApplied && w1 && Object.keys(w1).length > 0) {
         applyFeedPatch(w1);
-      } else if (!wave1Ready) {
+      } else if (!wave1Ready && !staticHomeApplied) {
         // Offline cold-install resilience fallback ONLY after live request fails
         const offlineW1 = {
           trending: getCachedData('trending', { allowOfflineFallback: true }) || [],

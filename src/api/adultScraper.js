@@ -109,6 +109,64 @@ function toSlug(str) {
   return str.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
 
+function normAdultCompare(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\b(ova|tv|special|episode|ep|part|uncensored|censored|hd|1080p|720p|480p|eng(?:lish)?\s*sub(?:bed)?|eng(?:lish)?\s*dub(?:bed)?|subbed|dubbed|sub|dub|the animation|animation)\b/gi, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function adultDiceSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const bigrams = (s) => {
+    const map = new Map();
+    for (let i = 0; i < s.length - 1; i++) {
+      const bg = s.slice(i, i + 2);
+      map.set(bg, (map.get(bg) || 0) + 1);
+    }
+    return map;
+  };
+  const ba = bigrams(a);
+  const bb = bigrams(b);
+  let overlap = 0;
+  for (const [bg, count] of ba.entries()) {
+    overlap += Math.min(count, bb.get(bg) || 0);
+  }
+  return (2 * overlap) / (a.length + b.length - 2);
+}
+
+function scoreAdultCandidate(candidateText, titleVariants) {
+  const candNorm = normAdultCompare(candidateText);
+  if (!candNorm) return 0;
+  const candTokens = new Set(candNorm.split(' ').filter(w => w.length >= 2));
+  let best = 0;
+  for (const tv of titleVariants) {
+    const targetNorm = normAdultCompare(tv);
+    if (!targetNorm) continue;
+    const dice = adultDiceSimilarity(candNorm, targetNorm);
+    const tTokens = targetNorm.split(' ').filter(w => w.length >= 2);
+    const hitCount = tTokens.filter(w => candTokens.has(w)).length;
+    const coverage = tTokens.length > 0 ? hitCount / tTokens.length : 0;
+    // Require full-token coverage only when the target has >= 2 meaningful words;
+    // blend so renamed SEO titles containing the entire anime title still match cleanly
+    // while unrelated titles sharing only 1 generic word score low (< 0.50).
+    const tokenScore = (tTokens.length >= 2 && coverage === 1)
+      ? 0.9
+      : (tTokens.length >= 3 && coverage >= 0.75 ? 0.74 : coverage * 0.65);
+    const s = Math.max(dice, tokenScore);
+    if (s > best) best = s;
+  }
+  return best;
+}
+
+function isExplicitDubLabel(text) {
+  return /\b(eng(?:lish)?\s*dub(?:bed)?|dubbed|dub)\b/i.test(String(text || ''));
+}
+
 /**
  * Scrapes HStream for dedicated 18+ adult / Hentai anime episodes.
  */
@@ -175,25 +233,39 @@ export async function scrapeHStream(primaryTitle, episode = 1, isMovie = false, 
           .map(m => m[1].startsWith('http') ? m[1] : `${BASE_URL}${m[1]}`);
 
         if (matches.length > 0) {
-          // Find matching episode link
-          const epMatch = matches.find(u => {
-            const slug = u.split('/').pop() || '';
-            return new RegExp(`[-_]0?${epNum}(?:$|[\\?#])`, 'i').test(slug);
-          }) || matches[0];
+          // Deduplicate and score candidates strictly by title similarity + exact episode match.
+          // Never fall back blindly to matches[0], which can play a completely unrelated series.
+          const uniqueMatches = Array.from(new Set(matches));
+          let bestUrl = null;
+          let bestScore = 0;
+          for (const u of uniqueMatches) {
+            const rawSlug = decodeURIComponent(u.split('/').pop() || '').split(/[?#]/)[0];
+            const epOk = new RegExp(`(?:^|[-_])(?:ep(?:isode)?[-_]?)?0?${epNum}$`, 'i').test(rawSlug)
+              || (epNum === 1 && !/[-_]\d+$/.test(rawSlug));
+            if (!epOk) continue;
+            const slugTitle = rawSlug.replace(/[-_](?:ep(?:isode)?[-_]?)?0?\d+$/i, '').replace(/[-_]+/g, ' ');
+            const sc = scoreAdultCandidate(slugTitle, titles);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestUrl = u;
+            }
+          }
 
-          if (epMatch) {
-            const pRes = await adultHttp(epMatch, { timeout: 6000 });
+          if (bestUrl && bestScore >= 0.72) {
+            const pRes = await adultHttp(bestUrl, { timeout: 6000 });
             if (pRes.status === 200) {
-              targetUrl = epMatch;
+              targetUrl = bestUrl;
               pageHtml = await pRes.text();
               cookiesHeader = pRes.cookies.map(c => c.split(';')[0]).join('; ');
               for (const c of pRes.cookies) {
                 const m = c.match(/XSRF-TOKEN=([^;]+)/);
                 if (m) { xsrfToken = decodeURIComponent(m[1]); break; }
               }
-              console.log(`[scrapeHStream] Found search match: ${epMatch}`);
+              console.log(`[scrapeHStream] Verified search match (${bestScore.toFixed(2)}): ${bestUrl}`);
               break;
             }
+          } else {
+            console.warn(`[scrapeHStream] Rejected search hits for "${t}" ep ${epNum} (bestScore=${bestScore.toFixed(2)})`);
           }
         }
       } catch (err) {
@@ -245,27 +317,11 @@ export async function scrapeHStream(primaryTitle, episode = 1, isMovie = false, 
   const video720p = `${streamBase}/x264.720p.mp4`;
   const subVtt = `${streamBase}/eng.vtt`;
 
+  const isDub = isExplicitDubLabel(`${data.title || ''} ${targetUrl.split('/').pop() || ''}`);
   const servers = [
     {
-      name: 'HStream-HD (720p)',
-      type: 'sub',
-      videoUrl: video720p,
-      embedUrl: targetUrl,
-      referer: BASE_URL,
-      isHLS: true,
-      format: 'mp4',
-      subtitles: [
-        {
-          id: 0,
-          lang: 'English',
-          label: 'English',
-          url: subVtt
-        }
-      ]
-    },
-    {
-      name: 'HStream-HD (720p) (DUB)',
-      type: 'dub',
+      name: isDub ? 'HStream-HD (720p) (DUB)' : 'HStream-HD (720p)',
+      type: isDub ? 'dub' : 'sub',
       videoUrl: video720p,
       embedUrl: targetUrl,
       referer: BASE_URL,
@@ -312,6 +368,7 @@ export async function scrapeHentaiCity(primaryTitle, episode = 1, isMovie = fals
   const titles = getAdultTitleVariants(rawTitles);
 
   let matchedPageUrl = null;
+  let matchedTitleText = '';
 
   // 1. Direct hit via KNOWN_ADULT_SERIES_MAP for classic titles with renamed SEO titles on HentaiCity
   const isDonburi = (animeId && String(animeId) === '2697') || 
@@ -320,6 +377,7 @@ export async function scrapeHentaiCity(primaryTitle, episode = 1, isMovie = fals
     const eps = KNOWN_ADULT_SERIES_MAP[2697];
     if (epNum <= eps.length) {
       matchedPageUrl = eps[epNum - 1];
+      matchedTitleText = primaryTitle;
       console.log(`[scrapeHentaiCity] Mapped Donburi Kazoku / Like Mother, Like Daughter ep ${epNum}:`, matchedPageUrl);
     } else {
       console.warn(`[scrapeHentaiCity] Donburi Kazoku has only 2 episodes. Requested ep ${epNum}`);
@@ -327,15 +385,13 @@ export async function scrapeHentaiCity(primaryTitle, episode = 1, isMovie = fals
     }
   }
 
-  // 2. Dynamic catalog search
+  // 2. Dynamic catalog search with strict full-title scoring (prevents unrelated series matching 1 word)
   if (!matchedPageUrl) {
-    // Extract specific title keywords to prevent matching unrelated series
-    const titleKeywords = titles.flatMap(t => 
-      t.toLowerCase().split(/\s+/).filter(w => w.length >= 3 && !['the', 'and', 'for', 'with', 'anime', 'hentai', 'animation', 'special', 'episode', 'series', 'mother', 'daughter', 'family'].includes(w))
-    );
+    let bestUrl = null;
+    let bestTitle = '';
+    let bestScore = 0;
 
-    const searchQueries = [...titles];
-    for (const q of searchQueries) {
+    for (const q of titles) {
       try {
         const searchUrl = `${HENTAICITY_BASE}/search/video/${encodeURIComponent(q)}`;
         const res = await adultHttp(searchUrl, { timeout: 6000 });
@@ -344,30 +400,37 @@ export async function scrapeHentaiCity(primaryTitle, episode = 1, isMovie = fals
         const matches = [...html.matchAll(/<a[^>]+class=["'][^"']*video-title[^"']*["'][^>]+href=["']([^"']+)["'][^>]*title=["']([^"']+)["']/gi)];
         if (matches.length === 0) continue;
 
-        let chosen = null;
+        const epRegex = new RegExp(`(?:ep|episode|\\s|-|_|part)0?${epNum}(?:\\b|[^0-9]|$)`, 'i');
         for (const m of matches) {
           const href = m[1];
-          const title = m[2].toLowerCase();
+          const titleRaw = m[2];
+          const titleLow = titleRaw.toLowerCase();
           const hrefLow = href.toLowerCase();
+          if (!epRegex.test(titleLow) && !epRegex.test(hrefLow)) continue;
 
-          // Must match at least one specific anime title keyword (prevents picking random unrelated titles)
-          const hasKeyword = titleKeywords.length === 0 || titleKeywords.some(kw => title.includes(kw) || hrefLow.includes(kw));
-          if (!hasKeyword) continue;
-
-          const epRegex = new RegExp(`(?:ep|episode|\\s|-|_|part)0?${epNum}(?:\\b|[^0-9]|$)`, 'i');
-          if (epRegex.test(title) || epRegex.test(hrefLow)) {
-            chosen = href.startsWith('http') ? href : `${HENTAICITY_BASE}${href}`;
-            break;
+          const slugText = hrefLow.split('/').pop()?.replace(/\.html$/i, '').replace(/[-_][a-z0-9]{8,}$/i, '').replace(/[-_]+/g, ' ') || '';
+          const sc = Math.max(
+            scoreAdultCandidate(titleRaw, titles),
+            scoreAdultCandidate(slugText, titles)
+          );
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestUrl = href.startsWith('http') ? href : `${HENTAICITY_BASE}${href}`;
+            bestTitle = titleRaw;
           }
         }
-
-        if (chosen) {
-          matchedPageUrl = chosen;
-          break;
-        }
+        if (bestScore >= 0.9) break;
       } catch (err) {
         console.warn(`[scrapeHentaiCity] Search probe failed for "${q}":`, err.message);
       }
+    }
+
+    if (bestUrl && bestScore >= 0.72) {
+      matchedPageUrl = bestUrl;
+      matchedTitleText = bestTitle;
+      console.log(`[scrapeHentaiCity] Verified search match (${bestScore.toFixed(2)}): ${bestTitle} -> ${bestUrl}`);
+    } else {
+      console.warn(`[scrapeHentaiCity] Rejected search hits for "${primaryTitle}" ep ${epNum} (bestScore=${bestScore.toFixed(2)})`);
     }
   }
 
@@ -393,20 +456,11 @@ export async function scrapeHentaiCity(primaryTitle, episode = 1, isMovie = fals
 
     const isHLS = videoUrl.includes('.m3u8');
     const baseName = isHLS ? 'HentaiCity (Multi-Res)' : 'HentaiCity-HD';
+    const isDub = isExplicitDubLabel(`${matchedTitleText} ${matchedPageUrl}`);
     const servers = [
       {
-        name: baseName,
-        type: 'sub',
-        videoUrl,
-        embedUrl: matchedPageUrl,
-        referer: HENTAICITY_BASE,
-        isHLS,
-        format: isHLS ? 'hls' : 'mp4',
-        subtitles: []
-      },
-      {
-        name: `${baseName} (DUB)`,
-        type: 'dub',
+        name: isDub ? `${baseName} (DUB)` : baseName,
+        type: isDub ? 'dub' : 'sub',
         videoUrl,
         embedUrl: matchedPageUrl,
         referer: HENTAICITY_BASE,

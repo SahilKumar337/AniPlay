@@ -508,6 +508,25 @@ export function getDetailCacheAgeLabel(id) {
   return null;
 }
 
+export function getDetailCacheTimestamp(id) {
+  if (!id) return 0;
+  const idKey = String(id);
+  const memTs = DETAIL_AGE_CACHE.get(idKey);
+  if (memTs) return memTs;
+  if (DETAIL_MISS_CACHE.has(idKey)) return 0;
+  try {
+    const raw = localStorage.getItem(`aniplay_detail_${id}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.timestamp) {
+        DETAIL_AGE_CACHE.set(idKey, parsed.timestamp);
+        return parsed.timestamp;
+      }
+    }
+  } catch (_) {}
+  return 0;
+}
+
 export function savePersistedEpisodeMeta(cacheKey, rawObj) {
   if (!cacheKey || !rawObj || typeof localStorage === 'undefined') return;
   try {
