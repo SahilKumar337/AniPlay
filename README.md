@@ -33,7 +33,7 @@ AniPlay is a modern, fast, ad-free anime discovery, tracking, and streaming clie
 * **🎯 Accurate Quality Selection (`v5.2`):** Removed broken ghost / trick-play qualities (such as `360p 0.0 Mbps`) and mislabeled resolutions, with automatic revert to **Auto** if a chosen quality stalls or fails.
 * **📥 Instant Single-Pass MP4 Downloads (`v5.2`):** Direct **Media3** muxing with zero temp files, synced in-app & notification progress percentages, real decoded quality labels, and cleaner download lists.
 * **🚀 Near-Instant Anime Details & Fresh Episodes (`v5.2`):** Status-aware **Cloudflare Pages** sharded CDN (`20k+` anime), finger-down card prewarming, 0ms local cache hits, and automatic live detection when newly released episodes air.
-* **🔄 Self-Healing Catalog & Auto-Fixes (`v5.2`):** 12-hour automated catalog refreshes, remote slug/override hot-fixes without requiring a new APK, plus **Harem** filter in Browse & Search.
+* **🔄 Self-Healing Catalog & Auto-Fixes (`v5.2`):** 12-hour automated catalog refreshes, remote slug/override hot-fixes without requiring a new APK.
 * **🛠️ UI, Stability & Native 120Hz Engine (`v5.0–v5.2`):** React Native `0.88.1` (Fabric & Hermes), **C++ JSI** storage, **Media3 ExoPlayer** with PiP, `0.25x–4.0x` speed, Live Sub Sync, fixed Help & Feedback editor, **Supabase** cloud sync, and durable offline sync outbox.
 * **🔐 Zero-Loss Upgrade:** Signed universal APK (`arm64-v8a` + `armeabi-v7a` + `x86_64`) installs directly over `v5.1.0`, `v5.0.0`, and `v1.6.1` while keeping all local data intact.
 
